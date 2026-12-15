@@ -50,6 +50,12 @@ npm start          # http://localhost:12000, seeds on first run
 - `apps/web/src/api.ts` is the only place that talks HTTP; add endpoints there, typed, and keep
   the shapes aligned with `serialize.ts` on the server.
 
+- Forecast (`/api/forecast`) is derived, not stored: `forecastPlant` in core pools the
+  posted runs in the window, volume-weights the slate, and projects at the observed rate
+  unless a rate is passed. It returns `null` with no runs — keep that, a projection with
+  no basis reads like a measurement. Crude days of cover comes from the latest posted dip
+  per `product_group = 'CRUDE'` tank.
+
 ## Styling and appearance
 
 - Every colour comes from a token in `apps/web/src/styles.css`. Never write a literal hex or
