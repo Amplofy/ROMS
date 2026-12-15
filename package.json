@@ -4,10 +4,13 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
-    "build": "npm run build -w @oilerp/core",
+    "build": "npm run build -w @oilerp/core && npm run build -w @oilerp/web",
+    "start": "npm run build -w @oilerp/core && node apps/server/src/index.ts",
+    "dev": "npm run build && node apps/server/src/index.ts",
     "test": "npm run test -w @oilerp/core",
     "typecheck": "npm run typecheck -w @oilerp/core"
   },

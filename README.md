@@ -28,8 +28,8 @@ batch reconciliation.
 | Settlement / invoicing | **done (core)** | `packages/core/src/commercial.ts`, `money.ts` |
 | Exchanges / buy-sell / loans | planned | — |
 | Multi-currency and FX revaluation | planned | — |
-| Persistence, auth, RBAC, configuration | planned | `apps/` |
-| UI console (tank board, nomination board, trade P&L) | planned | `apps/` |
+| Persistence, auth, RBAC, configuration | **done** | `apps/server` |
+| UI console (tank board, nomination board, trade P&L) | **done** | `apps/web` |
 
 "Core" means the domain logic exists and is tested as pure functions. It does not yet mean
 there is a database, an API or a screen.
@@ -60,23 +60,65 @@ packages/core/        domain logic, no I/O, no framework
   src/commercial.ts   price formulas, contracts, delivery invoicing
   src/upstream.ts     production, DOI, royalty/severance, JV allocation
   test/               vitest suites
+apps/server/          Fastify API, SQLite schema, auth, seed
+apps/web/             React console (Vite), served by the API process
 ```
+
+## Platform
+
+| Concern | Implementation |
+| --- | --- |
+| Storage | SQLite through Node's built-in `node:sqlite` — no native build, no daemon. Append-only triggers reject UPDATE/DELETE on the movement table. |
+| API | Fastify 5, tenant-scoped by session, JSON over `/api`. |
+| Sessions | scrypt password hashes, HMAC-SHA256 session cookie, `HttpOnly` + `SameSite=Lax`. |
+| Tenancy | Every row carries `tenant_id`; every query filters on the session's tenant. Demo and live data never share a table partition. |
+| Authorisation | Role → permission map, checked per route (`read`, `write`, `config:write`, `users:write`, `audit:read`). |
+| Audit | `audit_log` records actor, action and before/after payload for every configuration change and login. |
+| UI | React + Vite, served by the same process. |
+
+### Roles
+
+| Role | Can |
+| --- | --- |
+| `owner` / `admin` | Everything, including configuration and user administration |
+| `operator` | Post movements, issue invoices — no configuration |
+| `viewer` | Read only |
+| `demo` | Read only, scoped to the demo tenant |
+
+Configuration is data, not code: settings are edited through the API, gated on `config:write`, and
+each change is written to the audit trail with its previous value.
 
 ## Commands
 
 ```bash
 npm install
+npm run build     # core (tsc) + web (vite)
+npm start         # http://localhost:12000
 npm test          # 76 tests
-npm run build
 npm run typecheck
 ```
+
+The database is created and seeded on first start under `apps/server/data/` (gitignored).
+
+### Accounts
+
+| Tenant | Email | Password | Role |
+| --- | --- | --- | --- |
+| PRL Energy (live, empty) | `admin@prl.example` | `prl-admin-2026` | owner |
+| PRL Energy (live, empty) | `operator@prl.example` | `prl-operator-2026` | operator |
+| North Sea Demo | — | "Explore the demo tenant" button | demo (read-only) |
+
+The demo tenant is seeded with 56 movements across a 30-day window, four tanks with strapping
+tables and gauges, five nominations with tickets, three contracts, 21 Brent assessments, two
+invoices, six months of well production, a division of interest and two joint ventures.
 
 ## Roadmap
 
 1. **Core math and domain breadth** — done: conversions, ledger, tanks, logistics, commercial, upstream.
-2. **Platform** — Postgres schema (append-only, hash chain enforced in SQL), Fastify API, sign-in
-   plus demo mode, RBAC where configuration changes require an authorised role and are audited.
-3. **UI console** — tank board, nomination board, contract and invoice screens, production and JV views.
-4. **Depth** — exchanges and loans, multi-currency FX revaluation, scheduling and cargo planning,
+2. **Platform** — done: append-only storage, Fastify API, sign-in and demo tenant, RBAC, audited configuration.
+3. **UI console** — done: overview, tank inventory, ledger, nominations, contracts, production, administration.
+4. **Write paths** — post movements and invoice deliveries from the UI (API endpoints exist; screens next).
+5. **Depth** — exchanges and loans, multi-currency FX revaluation, scheduling and cargo planning,
    accruals and period close, reporting.
-5. **Custody-transfer grade** — pressure correction (CPL), 54A/54D tables, certified table validation.
+6. **Custody-transfer grade** — pressure correction (CPL), 54A/54D tables, certified table validation.
+7. **Production hardening** — move to Postgres for multi-writer concurrency, rate limiting, SSO.
