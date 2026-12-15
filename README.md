@@ -23,6 +23,14 @@ is logged.
 | Governance | Role-based access, posted documents locked, admin-only amendment and void, audit trail on every write |
 | Tenancy | Two seeded tenants: a live plant (master data only) and a read-only demo plant with three weeks of history |
 
+## Appearance
+
+The topbar has an appearance menu: dark, light or auto (follows the OS), six palettes (amber,
+teal, emerald, blue, violet, rose) and a comfortable or compact density. The choice is stored per
+browser and applied before the first paint, so there is no flash of the wrong theme. Everything
+resolves through CSS tokens, which is what makes light mode and the palettes work without
+per-page overrides.
+
 ## Stack
 
 - `packages/core` — pure domain logic (units, hydrocarbon, dip, calibration, tank, losses)

@@ -9,6 +9,7 @@ import Reports from "./pages/Reports";
 import Tankers from "./pages/Tankers";
 import Admin from "./pages/Admin";
 import Production from "./pages/Production";
+import ThemePicker from "./ThemePicker";
 import ErrorBoundary from "./ErrorBoundary";
 
 export type Page = "dashboard" | "dips" | "tanks" | "production" | "reports" | "tankers" | "admin";
@@ -23,10 +24,34 @@ const NAV: Array<{ key: Page; label: string; icon: string; group: string; adminO
   { key: "admin", label: "Administration", icon: "⚙", group: "Governance", adminOnly: true },
 ];
 
+const PAGES: Page[] = ["dashboard", "dips", "tanks", "production", "tankers", "reports", "admin"];
+
+function pageFromHash(): Page {
+  const key = window.location.hash.replace(/^#\/?/, "");
+  return PAGES.includes(key as Page) ? (key as Page) : "dashboard";
+}
+
 export default function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [master, setMaster] = useState<Master | null>(null);
-  const [page, setPage] = useState<Page>("dashboard");
+  const [page, setPage] = useState<Page>(() => pageFromHash());
+
+  const go = useCallback((next: Page) => {
+    setPage(next);
+    const hash = `#/${next}`;
+    if (window.location.hash !== hash) window.location.hash = hash;
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setPage(pageFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, [page]);
+
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
 
@@ -65,7 +90,7 @@ export default function App() {
     await api.logout().catch(() => undefined);
     setMe(null);
     setMaster(null);
-    setPage("dashboard");
+    go("dashboard");
   };
 
   const visibleNav = useMemo(
@@ -137,7 +162,7 @@ export default function App() {
               <button
                 key={item.key}
                 className={`nav-item${page === item.key ? " active" : ""}`}
-                onClick={() => setPage(item.key)}
+                onClick={() => go(item.key)}
               >
                 <span className="ico">{item.icon}</span>
                 {item.label}
@@ -168,6 +193,7 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             {me.org.demo && <span className="badge warn">read-only demo</span>}
+            <ThemePicker />
             <span className="badge">{me.user.role}</span>
             <span className="tiny faint">{new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}</span>
           </div>
@@ -179,9 +205,9 @@ export default function App() {
             <Dashboard
               me={me}
               master={master}
-              onOpenDips={() => setPage("dips")}
+              onOpenDips={() => go("dips")}
               onOpenTank={(id) => {
-                setPage("tanks");
+                go("tanks");
                 window.dispatchEvent(new CustomEvent("roms:open-tank", { detail: id }));
               }}
             />

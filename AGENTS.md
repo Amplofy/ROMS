@@ -49,3 +49,19 @@ npm start          # http://localhost:12000, seeds on first run
   the boundary message before hunting elsewhere.
 - `apps/web/src/api.ts` is the only place that talks HTTP; add endpoints there, typed, and keep
   the shapes aligned with `serialize.ts` on the server.
+
+## Styling and appearance
+
+- Every colour comes from a token in `apps/web/src/styles.css`. Never write a literal hex or
+  `rgba()` in a component or a new rule: add or reuse a token, otherwise light mode breaks.
+- Appearance is three data attributes on `<html>`: `data-theme` (dark|light), `data-accent`
+  (amber|teal|emerald|blue|violet|rose) and `data-density` (comfortable|compact). `theme.ts` owns
+  the store, persists to localStorage, follows `prefers-color-scheme` for "system" and repaints on
+  storage events from other tabs. A new palette needs both the dark block and the
+  `[data-theme="light"][data-accent=...]` block, plus an entry in `PALETTES`.
+- `--warn*` is deliberately independent of `--accent*`: a warning must stay amber whatever the
+  brand palette is, or it stops reading as a warning.
+- Tables: use `class="data"` (or the `table` alias). `table.table.compact` is the dense variant
+  used inside editors.
+- Respect `prefers-reduced-motion`; the stylesheet already zeroes transitions, so new animations
+  inherit that for free.
