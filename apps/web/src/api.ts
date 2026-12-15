@@ -1,262 +1,294 @@
 export interface Me {
-  user: { id: string; name: string; email: string; role: string };
-  tenant: { id: string; name: string; kind: string };
-  permissions: string[];
-  demo: boolean;
+  user: { id: string; name: string; email: string; role: string; department: string | null };
+  org: { code: string; name: string; demo: boolean };
+  permissions: { write: boolean; post: boolean; approve: boolean; admin: boolean; amend: boolean };
+  plants: Array<{ id: string; code: string; name: string; location: string | null }>;
+  settings: {
+    lossTolerancePct: number;
+    references: Array<{ key: string; label: string; tempC: number }>;
+    primaryRef: string;
+    shiftCodes: string[];
+    companyName: string;
+  };
 }
 
-export interface StockRow {
-  materialId: string;
-  code: string;
-  name: string;
-  api: number | null;
-  volume15M3: number;
-  massKg: number;
-  bbl: number;
-}
-
-export interface Tank {
-  code: string;
-  name: string;
-  locationId: string;
-  capacityM3: number;
-  fillPct: number;
-  levelMm: number;
-  freeWaterMm: number;
-  tempC: number;
-  ctl: number;
-  productObservedM3: number;
-  volume15M3: number;
-  massKg: number;
-  bookM3: number;
-  varianceM3: number;
-  variancePct: number;
-  takenAt: string;
-}
-
-export interface Summary {
-  generatedAt: string;
-  stock: StockRow[];
-  tanks: Tank[];
-  nominations: { total: number; pending: number; atRisk: number };
-  invoices: { count: number; valueMinor: number; currency: string };
-  production: { month: string; oilBbl: number; gasMcf: number };
-  ledger: { movements: number; chainValid: boolean; brokenAt: number | null };
-}
-
-export interface Movement {
+export interface Material {
   id: string;
-  seq: number;
+  code: string;
+  name: string;
   kind: string;
-  material: string;
-  from: string | null;
-  to: string | null;
-  occurredAt: string;
-  reference: string | null;
-  observedVolumeM3: number;
-  tempC: number;
-  volume15M3: number;
-  massKg: number;
-  ctl: number;
-  bbl: number;
-  hash: string;
+  groupCode: string | null;
+  api: number | null;
+  density15: number;
 }
 
-export interface Nomination {
+export interface MovementType {
   id: string;
   code: string;
-  material: string;
-  from: string;
-  to: string;
-  counterparty: string;
-  windowStart: string;
-  windowEnd: string;
-  nominatedM3: number;
-  deliveredM3: number;
-  variancePct: number;
-  withinTolerance: boolean;
-  status: "pending" | "match" | "over" | "under";
-  tickets: number;
-  ticketsOutsideWindow: number;
-  shortfallM3: number;
-  excessM3: number;
+  text: string;
+  subType: string | null;
+  direction: string;
+  requiresApproval: number;
 }
 
-export interface Contract {
+export interface Counterparty {
   id: string;
   code: string;
-  type: "purchase" | "sale";
-  material: string;
-  counterparty: string;
-  volume15M3: number;
-  pricing: { kind: string; index?: string; premiumPerBbl?: number; pricePerBbl?: number; days?: number };
-  incoterm: string;
-  currency: string;
-  tolerancePct: number;
-  invoices: {
-    deliveryDate: string;
-    deliveredVolumeM3: number;
-    volumeBbl: number;
-    pricePerBbl: number;
-    amountMinor: number;
-    currency: string;
-    withinTolerance: boolean;
-  }[];
-}
-
-export interface Quote {
-  index: string;
-  date: string;
-  pricePerBbl: number;
-}
-
-export interface ProductionPayload {
-  months: { month: string; oilBbl: number; gasMcf: number; waterBbl: number }[];
-  wells: { wellId: string; wellName: string; leaseId: string; month: string; oilBbl: number; gasMcf: number; waterBbl: number }[];
-  totals: { leaseId: string; oilBbl: number; gasMcf: number; waterBbl: number }[];
-  doi: { ownerId: string; ownerName: string; interest: number }[];
-  revenue: {
-    oilPricePerBbl: number;
-    grossValueMinor: number;
-    severanceMinor: number;
-    royaltyMinor: number;
-    distributableMinor: number;
-    ownerShares: { ownerId: string; interest: number; netMinor: number }[];
-    currency: string;
-  } | null;
-}
-
-export interface Setting {
-  key: string;
-  value: unknown;
-  updatedAt: string;
-  updatedBy: string;
-}
-
-export interface AuditEntry {
-  at: string;
-  actor: string;
-  action: string;
-  detail: Record<string, unknown>;
-}
-
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { ...((init?.headers as Record<string, string> | undefined) ?? {}) };
-  if (init?.body !== undefined) headers["content-type"] = "application/json";
-
-  const res = await fetch(path, { credentials: "include", ...init, headers });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({ error: res.statusText }))) as { error?: string };
-    throw new Error(body.error ?? `HTTP ${res.status}`);
-  }
-  return (await res.json()) as T;
-}
-
-export function post<T>(path: string, body?: unknown): Promise<T> {
-  return api<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
-}
-
-export function put<T>(path: string, body: unknown): Promise<T> {
-  return api<T>(path, { method: "PUT", body: JSON.stringify(body) });
-}
-
-export const nf = (n: number, d = 0): string =>
-  Number.isFinite(n) ? n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
-
-export const money = (minor: number, currency: string): string =>
-  `${(minor / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
-
-export const shortDate = (iso: string): string =>
-  new Date(iso).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-
-export const dateTime = (iso: string): string =>
-  new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
-
-export function formulaText(c: Contract): string {
-  const p = c.pricing;
-  if (p.kind === "fixed") return `Fixed ${nf(p.pricePerBbl ?? 0, 2)} / bbl`;
-  if (p.kind === "index") return `${p.index} ${p.premiumPerBbl! >= 0 ? "+" : ""}${nf(p.premiumPerBbl ?? 0, 2)} / bbl`;
-  return `${p.index} ${p.days}-day avg ${p.premiumPerBbl! >= 0 ? "+" : ""}${nf(p.premiumPerBbl ?? 0, 2)} / bbl`;
-}
-
-export interface MasterData {
-  materials: { id: string; code: string; name: string; density15: number; api: number }[];
-  locations: { id: string; code: string; name: string; kind: string }[];
-  counterparties: { id: string; code: string; name: string }[];
-}
-
-export function master(): Promise<MasterData> {
-  return api<MasterData>("/api/master");
-}
-
-export interface LossLine {
-  cause: "evaporative" | "ocean" | "pumping" | "shrinkage" | "unaccounted";
-  label: string;
-  volumeM3: number;
-  pctOfLoss: number;
-  pctOfThroughput: number;
-}
-
-export interface LossReport {
-  id: string;
-  locationCode: string;
-  locationName: string;
-  materialCode: string;
-  periodStart: string;
-  periodEnd: string;
-  note: string;
-  evidence: { openingM3: number; receiptsM3: number; issuesM3: number; closingM3: number };
-  throughputM3: number;
-  expectedClosingM3: number;
-  totalLossM3: number;
-  totalLossPct: number;
-  accountedM3: number;
-  unaccountedM3: number;
-  unaccountedPct: number;
-  lines: LossLine[];
-  withinTolerance: boolean;
-  tolerancePct: number;
-  lossPerDayM3: number | null;
-  flags: string[];
-}
-
-export function losses(): Promise<{ reports: LossReport[] }> {
-  return api<{ reports: LossReport[] }>("/api/operations/losses");
-}
-
-export interface PlantProduct {
-  productId: string;
   name: string;
-  volumePct: number;
-  volume15M3: number;
-  bbl: number;
-  massKg: number;
+  kind: string;
 }
 
-export interface PlantRun {
+export interface UnitSummary {
   id: string;
   code: string;
+  name: string;
+  kind: string;
   plant: string;
-  startedAt: string;
-  endedAt: string;
-  note: string;
-  components: { crudeId: string; name: string; sharePct: number; api: number; sulphurPct: number }[];
-  yields: { productId: string; name: string; volumePct: number }[];
-  intakeM3: number;
-  intakeBbl: number;
-  intakeMassKg: number;
-  diet: { api: number; density15KgM3: number; sulphurPct: number; costPerBbl: number | null };
-  products: PlantProduct[];
-  productVolumePct: number;
-  fuelLossPct: number;
-  fuelLossM3: number;
-  fuelLossMassKg: number;
-  massClosurePct: number;
-  balanced: boolean;
-  flags: string[];
-  error?: string;
+  capacityL: number;
+  productGroup: string | null;
+  roofType: string;
+  costCenter: string | null;
+  calibration: { method: string | null; litresPerMm: number | null; roofDisplacementL: number };
+  latest: {
+    id: string;
+    date: string;
+    oilMm: number;
+    waterMm: number;
+    tempC: number;
+    productL: number;
+    ullageL: number;
+    netL: number;
+    netMt: number;
+    lossPct: number;
+    density15: number;
+    stockMt: number;
+    breach: boolean;
+  } | null;
+  fillPct: number;
+  breachCount: number;
 }
 
-export function plantRuns(): Promise<{ runs: PlantRun[] }> {
-  return api<{ runs: PlantRun[] }>("/api/plant/runs");
+export interface Master {
+  plants: Array<{ id: string; code: string; name: string; location: string | null }>;
+  units: UnitSummary[];
+  materials: Material[];
+  movementTypes: MovementType[];
+  counterparties: Counterparty[];
+  users: Array<{ id: string; name: string; email: string; role: string }>;
+  departments: Array<{ id: string; code: string; name: string }>;
+  references: Array<{ key: string; label: string; tempC: number }>;
+  primaryRef: string;
+  shiftCodes: string[];
+  lossTolerancePct: number;
 }
+
+export interface DipLine {
+  lineNo: number;
+  materialId: string;
+  materialCode: string;
+  materialName: string;
+  counterpartyId: string | null;
+  counterpartyName: string | null;
+  volumeL: number;
+  mt: number;
+  bbl: number;
+  lt: number;
+  note: string | null;
+}
+
+export interface DipSide {
+  oilMm: number;
+  waterMm: number;
+  tempC: number;
+  density15: number;
+  grossL: number;
+  waterL: number;
+  roofL: number;
+  productL: number;
+  ullageL: number;
+}
+
+export interface Dip {
+  id: string;
+  docNo: string;
+  docYear: string;
+  itemNo: number;
+  businessDate: string;
+  shift: string;
+  status: "draft" | "posted" | "void";
+  movementType: { code: string; text: string; direction: string; subType: string | null } | null;
+  plant: { code: string; name: string } | null;
+  unit: { id: string; code: string; name: string; kind: string; capacityL: number; roofType: string } | null;
+  operator: string | null;
+  supervisor: string | null;
+  otFlag: boolean;
+  remarks: string | null;
+  before: DipSide;
+  after: DipSide;
+  net: { volumeL: number; mt: number; bbl: number; lt: number; vcf: number; basis: string };
+  bookedL: number;
+  loss: { volumeL: number; mt: number; pct: number };
+  tolerancePct: number;
+  breach: boolean;
+  locked: boolean;
+  createdAt: string;
+  postedAt: string | null;
+  voidReason: string | null;
+  lines: DipLine[];
+}
+
+export interface Dashboard {
+  kpis: {
+    stockL: number;
+    stockMt: number;
+    dips30: number;
+    netL30: number;
+    netMt30: number;
+    breaches30: number;
+    openBreaches: number;
+    pendingDrafts: number;
+    tankCount: number;
+    avgFillPct: number;
+  };
+  tanks: UnitSummary[];
+  activity: Dip[];
+  notifications: Array<{ id: string; title: string; body: string; severity: string; created_at: string }>;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    headers: init?.body ? { "content-type": "application/json" } : undefined,
+    ...init,
+  });
+  if (!response.ok) {
+    let message = response.statusText;
+    try {
+      const body = (await response.json()) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(message, response.status);
+  }
+  const type = response.headers.get("content-type") ?? "";
+  if (type.includes("application/json")) return (await response.json()) as T;
+  return (await response.text()) as unknown as T;
+}
+
+export const api = {
+  me: () => request<Me>("/api/me"),
+  login: (email: string, password: string) =>
+    request<{ ok: true }>("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
+  demo: () => request<{ ok: true }>("/api/auth/demo", { method: "POST" }),
+  logout: () => request<{ ok: true }>("/api/auth/logout", { method: "POST" }),
+  master: () => request<Master>("/api/master"),
+  dashboard: () => request<Dashboard>("/api/dashboard"),
+  units: () => request<UnitSummary[]>("/api/units"),
+  unit: (id: string) =>
+    request<{
+      unit: UnitSummary & { roofLandingMm: number; plantId: string };
+      calibration: {
+        method: string;
+        litresPerMm: number | null;
+        roofDisplacementL: number;
+        effectiveFrom: string;
+        notes: string | null;
+        points: Array<{ levelMm: number; volumeL: number }>;
+      } | null;
+      curve: Array<{ levelMm: number; volumeL: number }>;
+      dips: Dip[];
+    }>(`/api/units/${id}`),
+  dips: (query: Record<string, string | number | undefined>) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== "") params.set(key, String(value));
+    }
+    return request<{
+      rows: Dip[];
+      total: number;
+      summary: { netL: number; netMt: number; lossL: number; breaches: number };
+      limit: number;
+      offset: number;
+    }>(`/api/dips?${params.toString()}`);
+  },
+  dip: (id: string) => request<{ dip: Dip; history: Dip[] }>(`/api/dips/${id}`),
+  lastDip: (unitId: string) => request<{ dip: Dip | null }>(`/api/dips/last?unitId=${unitId}`),
+  preview: (body: unknown) =>
+    request<{
+      computed: {
+        netL: number;
+        netMt: number;
+        netBbl: number;
+        netLt: number;
+        vcf: number;
+        beforeProductL: number;
+        afterProductL: number;
+        afterUllageL: number;
+        beforeUllageL: number;
+        beforeGrossL: number;
+        afterGrossL: number;
+        beforeWaterL: number;
+        afterWaterL: number;
+        beforeRoofL: number;
+        afterRoofL: number;
+        bases: Record<string, { volumeL: number; mt: number; bbl: number; lt: number; vcf: number; density: number }>;
+      };
+      tolerancePct: number;
+      lossL: number;
+      lossPct: number;
+      breach: boolean;
+      basis: string;
+    }>("/api/dips/preview", { method: "POST", body: JSON.stringify(body) }),
+  createDip: (body: unknown) => request<{ dip: Dip }>("/api/dips", { method: "POST", body: JSON.stringify(body) }),
+  updateDip: (id: string, body: unknown) =>
+    request<{ dip: Dip }>(`/api/dips/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  postDip: (id: string) => request<{ dip: Dip }>(`/api/dips/${id}/post`, { method: "POST" }),
+  voidDip: (id: string, reason: string) =>
+    request<{ ok: true }>(`/api/dips/${id}/void`, { method: "POST", body: JSON.stringify({ reason }) }),
+  notifications: () =>
+    request<Array<{ id: string; title: string; body: string; severity: string; createdAt: string; ackAt: string | null }>>(
+      "/api/notifications",
+    ),
+  ack: (id: string) => request<{ ok: true }>(`/api/notifications/${id}/ack`, { method: "POST" }),
+  report: (path: string, query: Record<string, string | undefined> = {}) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) if (value) params.set(key, value);
+    return request<Record<string, unknown>>(`/api/reports/${path}?${params.toString()}`);
+  },
+  tankers: () =>
+    request<{
+      tankers: Array<{ id: string; code: string; plateNo: string; capacityL: number; compartments: number; carrier: string | null }>;
+      loads: Array<{
+        id: string;
+        docNo: string;
+        loadedAt: string;
+        plateNo: string;
+        material: string;
+        counterparty: string | null;
+        volumeL: number;
+        mt: number;
+        sealNo: string | null;
+        status: string;
+      }>;
+    }>("/api/tankers"),
+  createLoad: (body: unknown) => request<{ id: string; docNo: string }>("/api/tanker-loads", { method: "POST", body: JSON.stringify(body) }),
+  admin: {
+    settings: () => request<Record<string, string>>("/api/admin/settings"),
+    saveSettings: (body: Record<string, string>) =>
+      request<{ ok: true }>("/api/admin/settings", { method: "PUT", body: JSON.stringify(body) }),
+    list: <T>(kind: string) => request<T[]>(`/api/admin/${kind}`),
+    create: (kind: string, body: unknown) =>
+      request<{ id: string }>(`/api/admin/${kind}`, { method: "POST", body: JSON.stringify(body) }),
+    update: (kind: string, id: string, body: unknown) =>
+      request<{ ok: true }>(`/api/admin/${kind}/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  },
+};

@@ -1,144 +1,207 @@
-import { useEffect, useState } from "react";
-import { api, post, type Me } from "./api";
-import { Login } from "./pages/Login";
-import { Overview } from "./pages/Overview";
-import { Tanks } from "./pages/Tanks";
-import { Operations } from "./pages/Operations";
-import { Plant } from "./pages/Plant";
-import { Ledger } from "./pages/Ledger";
-import { Logistics } from "./pages/Logistics";
-import { Commercial } from "./pages/Commercial";
-import { Upstream } from "./pages/Upstream";
-import { Admin } from "./pages/Admin";
-import "./styles.css";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, ApiError, type Master, type Me } from "./api";
+import { ToastHost, toast } from "./ui";
+import Login from "./pages/Login";
+import Dashboard from "./pages/Dashboard";
+import DipRegister from "./pages/DipRegister";
+import TankData from "./pages/TankData";
+import Reports from "./pages/Reports";
+import Tankers from "./pages/Tankers";
+import Admin from "./pages/Admin";
+import ErrorBoundary from "./ErrorBoundary";
 
-type PageKey =
-  | "overview"
-  | "movement"
-  | "plant"
-  | "tanks"
-  | "ledger"
-  | "logistics"
-  | "commercial"
-  | "upstream"
-  | "admin";
+export type Page = "dashboard" | "dips" | "tanks" | "reports" | "tankers" | "admin";
 
-const PAGES: { key: PageKey; label: string; glyph: string; title: string }[] = [
-  { key: "overview", label: "Overview", glyph: "◱", title: "Operations overview" },
-  { key: "movement", label: "Movement", glyph: "⇅", title: "Oil movement & loss" },
-  { key: "plant", label: "Plant", glyph: "⚗", title: "Plant operations" },
-  { key: "tanks", label: "Tanks", glyph: "▤", title: "Tank inventory" },
-  { key: "ledger", label: "Ledger", glyph: "≡", title: "Movement ledger" },
-  { key: "logistics", label: "Logistics", glyph: "⇄", title: "Nominations & tickets" },
-  { key: "commercial", label: "Commercial", glyph: "¤", title: "Contracts & pricing" },
-  { key: "upstream", label: "Upstream", glyph: "◈", title: "Production & revenue" },
-  { key: "admin", label: "Administration", glyph: "⚙", title: "Administration" },
+const NAV: Array<{ key: Page; label: string; icon: string; group: string; adminOnly?: boolean }> = [
+  { key: "dashboard", label: "Control room", icon: "◱", group: "Operations" },
+  { key: "dips", label: "Dip register", icon: "⇅", group: "Operations" },
+  { key: "tanks", label: "Tank data", icon: "▤", group: "Operations" },
+  { key: "tankers", label: "Tankers & gantry", icon: "⛟", group: "Logistics" },
+  { key: "reports", label: "Reports", icon: "≣", group: "Analysis" },
+  { key: "admin", label: "Administration", icon: "⚙", group: "Governance", adminOnly: true },
 ];
 
-export function App() {
+export default function App() {
   const [me, setMe] = useState<Me | null>(null);
-  const [ready, setReady] = useState(false);
-  const [page, setPage] = useState<PageKey>("overview");
+  const [master, setMaster] = useState<Master | null>(null);
+  const [page, setPage] = useState<Page>("dashboard");
+  const [loading, setLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
 
-  useEffect(() => {
-    api<Me>("/api/me")
-      .then(setMe)
-      .catch(() => setMe(null))
-      .finally(() => setReady(true));
+  const loadSession = useCallback(async () => {
+    try {
+      const session = await api.me();
+      const masterData = await api.master();
+      setMe(session);
+      setMaster(masterData);
+      setBootError(null);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setMe(null);
+        setMaster(null);
+      } else {
+        setBootError((error as Error).message);
+      }
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  async function signOut() {
-    await post("/api/auth/logout");
+  useEffect(() => {
+    void loadSession();
+  }, [loadSession]);
+
+  const refreshMaster = useCallback(async () => {
+    try {
+      setMaster(await api.master());
+    } catch {
+      /* keep the previous master data */
+    }
+  }, []);
+
+  const signOut = async () => {
+    await api.logout().catch(() => undefined);
     setMe(null);
-    setPage("overview");
+    setMaster(null);
+    setPage("dashboard");
+  };
+
+  const visibleNav = useMemo(
+    () => NAV.filter((item) => !item.adminOnly || me?.permissions.admin),
+    [me],
+  );
+
+  const groups = useMemo(() => {
+    const map = new Map<string, typeof visibleNav>();
+    for (const item of visibleNav) {
+      const list = map.get(item.group) ?? [];
+      list.push(item);
+      map.set(item.group, list);
+    }
+    return [...map.entries()];
+  }, [visibleNav]);
+
+  if (loading) {
+    return (
+      <div className="center" style={{ paddingTop: "28vh" }}>
+        <div className="brand-mark" style={{ margin: "0 auto 14px" }}>R</div>
+        <div className="faint small">Starting ROMS…</div>
+      </div>
+    );
   }
 
-  if (!ready) return <div className="loading">loading</div>;
-  if (!me) return <Login onAuth={setMe} />;
+  if (!me || !master) {
+    return (
+      <>
+        <Login
+          onSignedIn={loadSession}
+          bootError={bootError}
+        />
+        <ToastHost />
+      </>
+    );
+  }
 
-  const canAdmin = me.permissions.some((p) => p === "config:write" || p === "users:write" || p === "audit:read");
-  const pages = PAGES.filter((p) => p.key !== "admin" || canAdmin);
-  const current = pages.find((p) => p.key === page) ?? pages[0]!;
+  const titles: Record<Page, { title: string; crumb: string }> = {
+    dashboard: { title: "Control room", crumb: "Operations" },
+    dips: { title: "Dip register", crumb: "Operations" },
+    tanks: { title: "Tank data", crumb: "Operations" },
+    reports: { title: "Reports & analysis", crumb: "Analysis" },
+    tankers: { title: "Tankers & gantry", crumb: "Logistics" },
+    admin: { title: "Administration", crumb: "Governance" },
+  };
 
   return (
-    <div className="app">
+    <div className="shell">
       <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark">OE</span>
-          <span>
-            <div className="brand-name">Oil ERP</div>
-            <div className="brand-sub">operations console</div>
-          </span>
+          <div className="brand-mark">R</div>
+          <div>
+            <div className="brand-name">ROMS</div>
+            <div className="brand-sub">Refinery operations</div>
+          </div>
         </div>
 
-        <div className="tenant-chip">
-          <div className="label">Tenant</div>
-          <div className="value">{me.tenant.name}</div>
+        <div className={`tenant-chip${me.org.demo ? " demo" : ""}`}>
+          <span className="label">{me.org.demo ? "Demo tenant · read-only" : "Tenant"}</span>
+          <span className="value">{me.org.name}</span>
         </div>
 
-        <nav className="nav">
-          <div className="section">Operations</div>
-          {pages
-            .filter((p) => p.key !== "admin")
-            .map((p) => (
-              <button key={p.key} className={p.key === page ? "active" : ""} onClick={() => setPage(p.key)}>
-                <span className="glyph">{p.glyph}</span>
-                <span>{p.label}</span>
+        {groups.map(([group, items]) => (
+          <div key={group}>
+            <div className="nav-group">{group}</div>
+            {items.map((item) => (
+              <button
+                key={item.key}
+                className={`nav-item${page === item.key ? " active" : ""}`}
+                onClick={() => setPage(item.key)}
+              >
+                <span className="ico">{item.icon}</span>
+                {item.label}
               </button>
             ))}
-          {canAdmin && (
-            <>
-              <div className="section">Governance</div>
-              <button className={page === "admin" ? "active" : ""} onClick={() => setPage("admin")}>
-                <span className="glyph">⚙</span>
-                <span>Administration</span>
-              </button>
-            </>
-          )}
-        </nav>
+          </div>
+        ))}
 
         <div className="sidebar-foot">
           <div className="who">
-            <div>{me.user.name}</div>
-            <div className="role">
+            <span className="name">{me.user.name}</span>
+            <span className="role">
               {me.user.role}
-              {me.demo ? " · read-only" : ""}
-            </div>
+              {me.user.department ? ` · ${me.user.department}` : ""}
+            </span>
           </div>
-          <button className="signout" onClick={signOut}>
-            sign out
+          <button className="btn ghost sm" style={{ marginTop: 10, width: "100%" }} onClick={() => void signOut()}>
+            Sign out
           </button>
         </div>
       </aside>
 
       <main className="main">
-        <div className="topbar">
-          <h1>{current.title}</h1>
-          <div className="meta">
-            <span>{me.tenant.kind === "demo" ? "demo tenant" : "live tenant"}</span>
-            <span>{new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}</span>
+        <header className="topbar">
+          <div>
+            <div className="crumb">{titles[page].crumb}</div>
+            <h1>{titles[page].title}</h1>
           </div>
-        </div>
+          <div className="topbar-actions">
+            {me.org.demo && <span className="badge warn">read-only demo</span>}
+            <span className="badge">{me.user.role}</span>
+            <span className="tiny faint">{new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })}</span>
+          </div>
+        </header>
 
         <div className="content">
-          {me.demo && (
-            <div className="demo-banner">
-              <span>Demo tenant — read-only. Postings, invoicing and configuration are disabled.</span>
-              <button onClick={signOut}>Sign in for full access</button>
-            </div>
+          <ErrorBoundary key={page}>
+          {page === "dashboard" && (
+            <Dashboard
+              me={me}
+              master={master}
+              onOpenDips={() => setPage("dips")}
+              onOpenTank={(id) => {
+                setPage("tanks");
+                window.dispatchEvent(new CustomEvent("roms:open-tank", { detail: id }));
+              }}
+            />
           )}
-
-          {page === "overview" && <Overview />}
-          {page === "movement" && <Operations me={me} />}
-          {page === "plant" && <Plant me={me} />}
-          {page === "tanks" && <Tanks me={me} />}
-          {page === "ledger" && <Ledger />}
-          {page === "logistics" && <Logistics me={me} />}
-          {page === "commercial" && <Commercial me={me} />}
-          {page === "upstream" && <Upstream me={me} />}
-          {page === "admin" && <Admin me={me} />}
+          {page === "dips" && <DipRegister me={me} master={master} refreshMaster={refreshMaster} />}
+          {page === "tanks" && <TankData me={me} master={master} refreshMaster={refreshMaster} />}
+          {page === "reports" && <Reports me={me} master={master} />}
+          {page === "tankers" && <Tankers me={me} master={master} />}
+          {page === "admin" && (
+            <Admin
+              me={me}
+              master={master}
+              refreshMaster={refreshMaster}
+              onSettingsChanged={() => {
+                void loadSession();
+                toast("Settings saved", "ok");
+              }}
+            />
+          )}
+          </ErrorBoundary>
         </div>
       </main>
+      <ToastHost />
     </div>
   );
 }

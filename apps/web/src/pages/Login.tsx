@@ -1,119 +1,104 @@
 import { useState } from "react";
-import { api, post, type Me } from "../api";
+import { api } from "../api";
+import { Field, toast } from "../ui";
 
-export function Login({ onAuth }: { onAuth: (me: Me) => void }) {
+export default function Login({ onSignedIn, bootError }: { onSignedIn: () => Promise<void>; bootError: string | null }) {
   const [email, setEmail] = useState("admin@prl.example");
   const [password, setPassword] = useState("prl-admin-2026");
-  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
     setBusy(true);
-    setError(null);
     try {
-      await post("/api/auth/login", { email, password });
-      onAuth(await api<Me>("/api/me"));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "sign-in failed");
+      await api.login(email, password);
+      await onSignedIn();
+    } catch (error) {
+      toast((error as Error).message, "bad");
     } finally {
       setBusy(false);
     }
-  }
+  };
 
-  async function demo() {
+  const enterDemo = async () => {
     setBusy(true);
-    setError(null);
     try {
-      await post("/api/auth/demo");
-      onAuth(await api<Me>("/api/me"));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "could not open demo");
+      await api.demo();
+      await onSignedIn();
+    } catch (error) {
+      toast((error as Error).message, "bad");
     } finally {
       setBusy(false);
     }
-  }
+  };
 
   return (
     <div className="login-wrap">
-      <div className="login-left">
-        <div>
-          <div className="kicker">Hydrocarbon operations platform</div>
-          <h1>One ledger from wellhead to vessel.</h1>
-          <p>
-            Tank inventory, nominations, index-linked contracts and production accounting on a single append-only
-            ledger — so book stock, physical stock and settlement never disagree.
-          </p>
-          <div className="feature-list">
-            <div className="feature">
-              <span className="tick">01</span>
-              <span>Volume corrected to 15 °C per API MPMS 11.1, with mass and barrels on every movement.</span>
-            </div>
-            <div className="feature">
-              <span className="tick">02</span>
-              <span>Nomination → ticket → reconciliation with tolerance bands and window breaches.</span>
-            </div>
-            <div className="feature">
-              <span className="tick">03</span>
-              <span>Severance, royalty and working-interest distribution that reconciles to the cent.</span>
-            </div>
-            <div className="feature">
-              <span className="tick">04</span>
-              <span>Hash-chained history: any retroactive edit is detectable, by anyone, at any time.</span>
-            </div>
+      <section className="login-hero">
+        <div className="brand" style={{ padding: 0, marginBottom: 28 }}>
+          <div className="brand-mark">R</div>
+          <div>
+            <div className="brand-name">ROMS</div>
+            <div className="brand-sub">Refinery operations management</div>
           </div>
         </div>
-        <div className="faint" style={{ fontSize: 11 }}>
-          Demo tenant: North Sea assets, 30 days of movements, read-only.
-        </div>
-      </div>
-
-      <div className="login-right">
-        <form className="login-form" onSubmit={submit}>
-          <div style={{ marginBottom: 24 }}>
-            <div className="brand" style={{ padding: 0 }}>
-              <span className="brand-mark">OE</span>
-              <span>
-                <div className="brand-name">Oil ERP</div>
-                <div className="brand-sub">operations console</div>
-              </span>
+        <h1>
+          Every dip, every grade,
+          <br />
+          <span>one auditable ledger.</span>
+        </h1>
+        <p>
+          Dip register, tank calibration, grade and vendor splits, loss control and approvals — built for
+          multi-product refineries, not retrofitted from one.
+        </p>
+        <div className="login-points">
+          {[
+            ["01", "Dip capture with before/after readings, ullage and floating-roof correction."],
+            ["02", "VCF and mass at every configured reference base — 15 °C, 60 °F, 85 °F."],
+            ["03", "Loss beyond tolerance escalates to the shift in-charge and terminal manager."],
+            ["04", "Every entry locks on posting; only an administrator can amend, and every change is logged."],
+          ].map(([idx, text]) => (
+            <div className="login-point" key={idx}>
+              <span className="idx">{idx}</span>
+              <span>{text}</span>
             </div>
-          </div>
+          ))}
+        </div>
+      </section>
 
-          <div className="field">
-            <label htmlFor="email">Email</label>
-            <input id="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" />
+      <section className="login-panel">
+        <form className="login-card" onSubmit={submit}>
+          <div>
+            <h2>Sign in</h2>
+            <div className="sub">Operator, supervisor, manager or administrator</div>
           </div>
-          <div className="field">
-            <label htmlFor="password">Password</label>
+          {bootError && <div className="banner bad">{bootError}</div>}
+          <Field label="Email">
+            <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" />
+          </Field>
+          <Field label="Password">
             <input
-              id="password"
+              className="input"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"
             />
-          </div>
-
-          <button className="btn" type="submit" disabled={busy}>
+          </Field>
+          <button className="btn primary" type="submit" disabled={busy} style={{ height: 40 }}>
             {busy ? "Signing in…" : "Sign in"}
           </button>
-
-          {error && <div className="error">{error}</div>}
-
-          <div className="divider">or</div>
-
-          <button className="btn ghost" type="button" onClick={demo} disabled={busy}>
-            Explore the demo tenant
+          <div className="center faint tiny">or</div>
+          <button className="btn" type="button" onClick={() => void enterDemo()} disabled={busy} style={{ height: 40 }}>
+            Explore the demo plant
           </button>
-
-          <p className="hint">
-            Demo is a separate tenant with its own data and a read-only role — it cannot see or touch live records.
+          <div className="tiny faint" style={{ lineHeight: 1.6 }}>
+            Owner account: <span className="mono">admin@prl.example</span> / <span className="mono">prl-admin-2026</span>
             <br />
-            Owner account for the live tenant: <code>admin@prl.example</code> / <code>prl-admin-2026</code>
-          </p>
+            The demo tenant carries the PRL seed data and is read-only.
+          </div>
         </form>
-      </div>
+      </section>
     </div>
   );
 }

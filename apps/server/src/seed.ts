@@ -1,918 +1,374 @@
-import type { DatabaseSync } from "node:sqlite";
+/**
+ * Seed: one live organisation (PRL) with master data only, and one demo
+ * organisation with the same plant plus three weeks of dip history.
+ *
+ * Nothing here is product logic — a new refinery starts empty and its
+ * administrator defines plants, tanks, grades and movement types in the UI.
+ */
+
 import { randomUUID } from "node:crypto";
-import {
-  appendMovement,
-  balances,
-  convertVolume,
-  ctl,
-  density15FromApi,
-  invoiceDelivery,
-  levelFromVolume,
-  volumeFromLevel,
-  type Movement,
-  type StrapPoint,
-} from "@oilerp/core";
-import { all, run } from "./db.ts";
 import { hashPassword } from "./auth.ts";
+import { all, one, putSetting, run, tx } from "./db.ts";
+import { computeFor, evaluateLoss, loadCalibration, movementDirection, referencesFor, type Reading } from "./dips.ts";
 
-const DAY = 86_400_000;
-
-function iso(daysAgo: number, hour = 8): string {
-  const d = new Date(Date.now() - daysAgo * DAY);
+const now = () => new Date().toISOString();
+const daysAgo = (n: number, hour = 6) => {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - n);
   d.setUTCHours(hour, 0, 0, 0);
-  return d.toISOString();
+  return d;
+};
+
+interface UnitSeed {
+  code: string;
+  name: string;
+  kind: "tank" | "bowser" | "vessel" | "gantry";
+  capacityL: number;
+  litresPerMm: number;
+  roof: "fixed" | "floating";
+  roofDisplacementL: number;
+  roofLandingMm: number;
+  group: string;
+  costCenter: string;
 }
 
-export function strappingTable(capacityM3: number) {
-  return [
-    { levelMm: 0, volumeM3: 0 },
-    { levelMm: 3000, volumeM3: Math.round(capacityM3 * 0.225) },
-    { levelMm: 6000, volumeM3: Math.round(capacityM3 * 0.47) },
-    { levelMm: 9000, volumeM3: Math.round(capacityM3 * 0.725) },
-    { levelMm: 12000, volumeM3: capacityM3 },
-  ];
+const UNITS: UnitSeed[] = [
+  { code: "KT52", name: "Crude Tank 52", kind: "tank", capacityL: 9_000_000, litresPerMm: 1050.0, roof: "floating", roofDisplacementL: 5_583.13, roofLandingMm: 900, group: "CRUDE", costCenter: "52221" },
+  { code: "KT53", name: "Crude Tank 53", kind: "tank", capacityL: 6_000_000, litresPerMm: 775.2, roof: "floating", roofDisplacementL: 4_120.5, roofLandingMm: 800, group: "CRUDE", costCenter: "52222" },
+  { code: "KT54", name: "Diesel Tank 54", kind: "tank", capacityL: 4_500_000, litresPerMm: 581.4, roof: "fixed", roofDisplacementL: 0, roofLandingMm: 0, group: "HSD", costCenter: "52231" },
+  { code: "KT55", name: "Jet A-1 Tank 55", kind: "tank", capacityL: 2_500_000, litresPerMm: 323.0, roof: "fixed", roofDisplacementL: 0, roofLandingMm: 0, group: "JETA1", costCenter: "52232" },
+  { code: "KT56", name: "Furnace Oil Tank 56", kind: "tank", capacityL: 1_800_000, litresPerMm: 232.6, roof: "fixed", roofDisplacementL: 0, roofLandingMm: 0, group: "FO", costCenter: "52233" },
+  { code: "GT01", name: "Gantry Meter 01", kind: "gantry", capacityL: 0, litresPerMm: 0, roof: "fixed", roofDisplacementL: 0, roofLandingMm: 0, group: "HSD", costCenter: "52300" },
+];
+
+const MATERIALS = [
+  { code: "MURBAN", name: "Murban Crude", kind: "crude", group: "CRD-IMP", api: 38.2, density: 834.7 },
+  { code: "ARAB-LIGHT", name: "Arab Light Crude", kind: "crude", group: "CRD-IMP", api: 33.4, density: 858.2 },
+  { code: "HSD", name: "High Speed Diesel", kind: "product", group: "DSL", api: 36.4, density: 845.2 },
+  { code: "JETA1", name: "Jet A-1", kind: "product", group: "JET", api: 42.0, density: 806.0 },
+  { code: "FO", name: "Furnace Oil", kind: "product", group: "FUEL", api: 22.6, density: 920.5 },
+  { code: "NAPHTHA", name: "Naphtha", kind: "product", group: "NAP", api: 55.1, density: 757.0 },
+  { code: "STADIS-450", name: "Stadis 450 Additive", kind: "additive", group: "ADD", api: null, density: 900.0 },
+];
+
+const MOVEMENT_TYPES = [
+  { code: "Z01", text: "Receipt from vendor", sub: "GR", direction: "receipt" },
+  { code: "Z02", text: "Issue to process", sub: "GI", direction: "issue" },
+  { code: "Z03", text: "Tank to tank transfer", sub: "TR", direction: "transfer" },
+  { code: "Z04", text: "Blending", sub: "BL", direction: "adjustment" },
+  { code: "Z05", text: "Product conversion", sub: "CV", direction: "adjustment" },
+  { code: "Z06", text: "Custody transfer out", sub: "CT", direction: "issue" },
+  { code: "Z55", text: "In house loss", sub: "GLG", direction: "loss" },
+  { code: "Z56", text: "In house gain", sub: "GLG", direction: "gain" },
+];
+
+const COUNTERPARTIES = [
+  { code: "PSO", name: "Pakistan State Oil", kind: "omc" },
+  { code: "SHELL", name: "Shell Pakistan", kind: "omc" },
+  { code: "TOTAL", name: "TotalEnergies", kind: "vendor" },
+  { code: "ADNOC", name: "ADNOC Trading", kind: "vendor" },
+  { code: "ATTOCK", name: "Attock Petroleum", kind: "customer" },
+  { code: "NLC", name: "National Logistics Cell", kind: "carrier" },
+];
+
+const DEPARTMENTS = ["Operations", "Oil Movement", "Logistics", "Commercial", "Finance", "Laboratory", "HSE"];
+
+interface OrgSeed {
+  id: string;
+  kind: "live" | "demo";
+  withHistory: boolean;
 }
 
-export function isSeeded(db: DatabaseSync): boolean {
-  const rows = all(db, "SELECT COUNT(*) AS n FROM tenants");
-  return Number(rows[0]?.n ?? 0) > 0;
-}
+function seedOrg(org: OrgSeed): void {
+  const plantId = randomUUID();
+  run(
+    "INSERT INTO plants (id, org_id, code, name, location, timezone, active) VALUES (?,?,?,?,?,?,1)",
+    plantId,
+    org.id,
+    "PRL",
+    "Pakistan Refinery Limited — Korangi Creek",
+    "Karachi, Pakistan",
+    "Asia/Karachi",
+  );
 
-export function seed(db: DatabaseSync): void {
-  const now = new Date().toISOString();
+  const defaults: Record<string, string> = {
+    company_name: org.kind === "demo" ? "PRL — Demo Plant" : "Pakistan Refinery Limited",
+    company_code: "PRL",
+    cost_center_default: "52221",
+    loss_tolerance_pct: "0.5",
+    ref1_label: "15 °C",
+    ref1_temp_c: "15",
+    ref2_label: "60 °F",
+    ref2_temp_c: "15.5556",
+    ref3_label: "85 °F",
+    ref3_temp_c: "29.4444",
+    primary_ref: "v60",
+    shift_codes: "A,B,C,G",
+    approval_required_above_pct: "0.5",
+  };
+  for (const [key, value] of Object.entries(defaults)) putSetting(org.id, key, value);
 
-  const tenants = [
-    { id: "t-demo", name: "North Sea Demo", kind: "demo" },
-    { id: "t-live", name: "PRL Energy", kind: "live" },
+  const deptIds = new Map<string, string>();
+  for (const name of DEPARTMENTS) {
+    const id = randomUUID();
+    deptIds.set(name, id);
+    run("INSERT INTO departments (id, org_id, code, name) VALUES (?,?,?,?)", id, org.id, name.slice(0, 4).toUpperCase(), name);
+  }
+
+  const materialIds = new Map<string, string>();
+  for (const m of MATERIALS) {
+    const id = randomUUID();
+    materialIds.set(m.code, id);
+    run(
+      `INSERT INTO materials (id, org_id, code, name, kind, group_code, api_gravity, density15, base_uom, active)
+       VALUES (?,?,?,?,?,?,?,?,?,1)`,
+      id, org.id, m.code, m.name, m.kind, m.group, m.api, m.density, "L",
+    );
+  }
+
+  const movementIds = new Map<string, string>();
+  for (const m of MOVEMENT_TYPES) {
+    const id = randomUUID();
+    movementIds.set(m.code, id);
+    run(
+      `INSERT INTO movement_types (id, org_id, code, text, sub_type, direction, affects_stock, requires_approval, active)
+       VALUES (?,?,?,?,?,?,1,?,1)`,
+      id, org.id, m.code, m.text, m.sub, m.direction,
+      m.direction === "loss" || m.direction === "gain" ? 1 : 0,
+    );
+  }
+
+  const counterpartyIds = new Map<string, string>();
+  for (const c of COUNTERPARTIES) {
+    const id = randomUUID();
+    counterpartyIds.set(c.code, id);
+    run(
+      "INSERT INTO counterparties (id, org_id, code, name, kind, active) VALUES (?,?,?,?,?,1)",
+      id, org.id, c.code, c.name, c.kind,
+    );
+  }
+
+  const unitIds = new Map<string, string>();
+  for (const u of UNITS) {
+    const id = randomUUID();
+    unitIds.set(u.code, id);
+    run(
+      `INSERT INTO units (id, org_id, plant_id, code, name, kind, capacity_l, product_group, roof_type,
+        roof_landing_mm, cost_center, active) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)`,
+      id, org.id, plantId, u.code, u.name, u.kind, u.capacityL, u.group, u.roof, u.roofLandingMm, u.costCenter,
+    );
+    if (u.kind === "tank") {
+      run(
+        `INSERT INTO calibrations (id, unit_id, method, litres_per_mm, roof_displacement_l, effective_from, notes)
+         VALUES (?,?,?,?,?,?,?)`,
+        randomUUID(), id, "litres_per_mm", u.litresPerMm, u.roofDisplacementL, "2024-01-01",
+        "Calibrated by PRL metrology; litres per mm from strapping certificate",
+      );
+    }
+  }
+
+  // A strapping table on one tank proves both calibration methods coexist.
+  const kt53 = unitIds.get("KT53")!;
+  const kt53Cal = one<{ id: string }>("SELECT id FROM calibrations WHERE unit_id = ?", kt53)!;
+  run("UPDATE calibrations SET method = 'strapping', litres_per_mm = NULL WHERE id = ?", kt53Cal.id);
+  const strap: Array<[number, number]> = [
+    [0, 0], [500, 389_000], [1000, 776_500], [2000, 1_551_000], [3000, 2_324_000],
+    [4000, 3_095_000], [5000, 3_864_000], [6000, 4_631_000], [7000, 5_395_000], [7750, 5_968_000],
   ];
-  for (const t of tenants) run(db, "INSERT INTO tenants VALUES (?,?,?,?)", t.id, t.name, t.kind, now);
+  for (const [level, volume] of strap) {
+    run(
+      "INSERT INTO calibration_points (id, calibration_id, level_mm, volume_l) VALUES (?,?,?,?)",
+      randomUUID(), kt53Cal.id, level, volume,
+    );
+  }
 
-  // ---- users -------------------------------------------------------------
-  const users = [
-    {
-      id: "u-owner",
-      tenant: "t-live",
-      email: "admin@prl.example",
-      name: "Amara Okonjo",
-      role: "owner",
-      password: "prl-admin-2026",
-    },
-    {
-      id: "u-ops",
-      tenant: "t-live",
-      email: "operator@prl.example",
-      name: "Tomas Reiter",
-      role: "operator",
-      password: "prl-operator-2026",
-    },
-    {
-      id: "u-demo",
-      tenant: "t-demo",
-      email: "demo@oilerp.example",
-      name: "Demo Visitor",
-      role: "demo",
-      password: "demo-visitor",
-    },
-  ];
+  const users: Array<{ email: string; name: string; role: string; dept: string }> =
+    org.kind === "demo"
+      ? [
+          { email: "demo@prl.example", name: "Demo Visitor", role: "viewer", dept: "Operations" },
+          { email: "demo.manager@prl.example", name: "Demo Terminal Manager", role: "manager", dept: "Operations" },
+        ]
+      : [
+          { email: "admin@prl.example", name: "Abdul Moiz", role: "owner", dept: "Operations" },
+          { email: "terminal.manager@prl.example", name: "Imran Sheikh", role: "manager", dept: "Operations" },
+          { email: "shift.incharge@prl.example", name: "Naveed Ahmed", role: "supervisor", dept: "Oil Movement" },
+          { email: "operator@prl.example", name: "Bilal Hussain", role: "operator", dept: "Oil Movement" },
+          { email: "finance@prl.example", name: "Sana Malik", role: "viewer", dept: "Finance" },
+        ];
+  const password = org.kind === "demo" ? "demo-visitor-2026" : "prl-admin-2026";
   for (const u of users) {
     run(
-      db,
-      "INSERT INTO users (id,tenant_id,email,name,password_hash,role,active) VALUES (?,?,?,?,?,?,1)",
-      u.id,
-      u.tenant,
-      u.email,
-      u.name,
-      hashPassword(u.password),
-      u.role,
+      `INSERT INTO users (id, org_id, email, name, password_hash, role, department_id, plant_id, active, created_at)
+       VALUES (?,?,?,?,?,?,?,?,1,?)`,
+      randomUUID(), org.id, u.email, u.name, hashPassword(password), u.role,
+      deptIds.get(u.dept) ?? null, plantId, now(),
     );
   }
 
-  // ---- demo master data --------------------------------------------------
-  const materials = [
-    { id: "m-crude", code: "CRUDE-BRENT", name: "Brent Blend Crude", api: 38.2 },
-    { id: "m-diesel", code: "DIESEL-10", name: "ULSD 10ppm", api: 36.4 },
-    { id: "m-jet", code: "JETA1", name: "Jet A-1", api: 42.0 },
-  ];
-  for (const m of materials) {
+  for (const [index, plate] of ["TKA-771", "TKA-772", "TKB-118"].entries()) {
     run(
-      db,
-      "INSERT INTO materials (id,tenant_id,code,name,density15,api,uom) VALUES (?,?,?,?,?,?,?)",
-      m.id,
-      "t-demo",
-      m.code,
-      m.name,
-      density15FromApi(m.api),
-      m.api,
-      "bbl",
+      `INSERT INTO tankers (id, org_id, code, plate_no, capacity_l, compartments, carrier_id, active)
+       VALUES (?,?,?,?,?,?,?,1)`,
+      randomUUID(), org.id, `TR-${index + 1}`, plate, 45_000, 4, counterpartyIds.get("NLC") ?? null,
     );
   }
 
-  const locations = [
-    { id: "l-term", code: "TERM-SV", name: "Sullom Voe Terminal", kind: "terminal", cap: null },
-    { id: "l-tk101", code: "TK-101", name: "Tank 101 — Crude", kind: "tank", cap: 60_000 },
-    { id: "l-tk102", code: "TK-102", name: "Tank 102 — Diesel", kind: "tank", cap: 45_000 },
-    { id: "l-tk103", code: "TK-103", name: "Tank 103 — Crude", kind: "tank", cap: 60_000 },
-    { id: "l-tk104", code: "TK-104", name: "Tank 104 — Jet", kind: "tank", cap: 30_000 },
-    { id: "l-vsl", code: "VSL-ATLANTIC", name: "MT Atlantic Dawn", kind: "vessel", cap: 90_000 },
-    { id: "l-w1", code: "W-14/9-A", name: "Well 14/9-A", kind: "well", cap: null },
-    { id: "l-w2", code: "W-14/9-B", name: "Well 14/9-B", kind: "well", cap: null },
-    { id: "l-lease", code: "LSE-PL208", name: "Licence PL208", kind: "lease", cap: null },
-    { id: "l-batt", code: "BATT-PL208", name: "PL208 Tank Battery", kind: "battery", cap: 8_000 },
-  ];
-  for (const l of locations) {
-    run(
-      db,
-      "INSERT INTO locations (id,tenant_id,code,name,kind,capacity_m3) VALUES (?,?,?,?,?,?)",
-      l.id,
-      "t-demo",
-      l.code,
-      l.name,
-      l.kind,
-      l.cap,
-    );
-  }
+  if (!org.withHistory) return;
+  seedHistory(org.id, plantId, unitIds, materialIds, movementIds, counterpartyIds);
+}
 
-  const tanks = [
-    { id: "tk-101", loc: "l-tk101", code: "TK-101", cap: 60_000 },
-    { id: "tk-102", loc: "l-tk102", code: "TK-102", cap: 45_000 },
-    { id: "tk-103", loc: "l-tk103", code: "TK-103", cap: 60_000 },
-    { id: "tk-104", loc: "l-tk104", code: "TK-104", cap: 30_000 },
-  ];
-  for (const t of tanks) {
-    run(db, "INSERT INTO tanks VALUES (?,?,?,?,?)", t.id, "t-demo", t.loc, t.code, JSON.stringify(strappingTable(t.cap)));
-  }
+interface HistoryPlan {
+  unit: string;
+  material: string;
+  counterparty: string;
+  density: number;
+  startMm: number;
+  stepMm: number[];
+  movement: string[];
+}
 
-  const densityOf: Record<string, number> = {
-    "m-crude": density15FromApi(38.2),
-    "m-diesel": density15FromApi(36.4),
-    "m-jet": density15FromApi(42.0),
-  };
+const HISTORY: HistoryPlan[] = [
+  { unit: "KT52", material: "MURBAN", counterparty: "ADNOC", density: 834.7, startMm: 7744, stepMm: [-120, 380, -95, 260, -140, 410, -88, -70], movement: ["Z02", "Z01", "Z02", "Z01", "Z55", "Z01", "Z02", "Z55"] },
+  { unit: "KT53", material: "ARAB-LIGHT", counterparty: "TOTAL", density: 858.2, startMm: 5120, stepMm: [300, -210, 180, -150, 240, -190, 160, -120], movement: ["Z01", "Z02", "Z01", "Z03", "Z01", "Z02", "Z01", "Z02"] },
+  { unit: "KT54", material: "HSD", counterparty: "PSO", density: 845.2, startMm: 3900, stepMm: [-180, 240, -160, 210, -140, -95, 300, -170], movement: ["Z06", "Z01", "Z06", "Z01", "Z02", "Z55", "Z01", "Z06"] },
+  { unit: "KT55", material: "JETA1", counterparty: "SHELL", density: 806.0, startMm: 2100, stepMm: [150, -120, 130, -110, -85, 160, -100, 90], movement: ["Z01", "Z06", "Z01", "Z06", "Z55", "Z01", "Z06", "Z01"] },
+  { unit: "KT56", material: "FO", counterparty: "ATTOCK", density: 920.5, startMm: 1450, stepMm: [-70, 120, -60, 95, -55, -40, 110, -50], movement: ["Z06", "Z01", "Z06", "Z01", "Z55", "Z55", "Z01", "Z06"] },
+];
 
-  const counterparties = [
-    { id: "cp-shell", code: "SHELL", name: "Shell Trading", roles: ["customer", "supplier"] },
-    { id: "cp-vitol", code: "VITOL", name: "Vitol SA", roles: ["customer"] },
-    { id: "cp-bp", code: "BP", name: "BP Oil International", roles: ["customer", "partner"] },
-    { id: "cp-nord", code: "NORD", name: "Nord Logistics AS", roles: ["carrier"] },
-  ];
-  for (const c of counterparties) {
-    run(db, "INSERT INTO counterparties VALUES (?,?,?,?,?)", c.id, "t-demo", c.code, c.name, JSON.stringify(c.roles));
-  }
+interface UnitDbRow {
+  id: string;
+  org_id: string;
+  plant_id: string;
+  code: string;
+  name: string;
+  kind: string;
+  capacity_l: number;
+  product_group: string | null;
+  roof_type: string;
+  roof_landing_mm: number;
+  cost_center: string | null;
+  active: number;
+}
 
-  // ---- live tenant master data -------------------------------------------
-  // Configuration, not history. A new tenant starts with its materials, routes,
-  // counterparties and empty tanks in place, and no operational records.
-  for (const m of materials) {
-    run(
-      db,
-      "INSERT INTO materials (id,tenant_id,code,name,density15,api,uom) VALUES (?,?,?,?,?,?,?)",
-      `live-${m.id}`,
-      "t-live",
-      m.code,
-      m.name,
-      density15FromApi(m.api),
-      m.api,
-      "bbl",
-    );
-  }
+function seedHistory(
+  orgId: string,
+  plantId: string,
+  unitIds: Map<string, string>,
+  materialIds: Map<string, string>,
+  movementIds: Map<string, string>,
+  counterpartyIds: Map<string, string>,
+): void {
+  const shiftCodes = ["A", "B", "C"];
+  let docSeq = 4900440000;
+  const operator = one<{ id: string }>(
+    "SELECT id FROM users WHERE org_id = ? AND role = 'operator'",
+    orgId,
+  ) ?? one<{ id: string }>("SELECT id FROM users WHERE org_id = ? ORDER BY role", orgId);
+  const supervisor = one<{ id: string }>(
+    "SELECT id FROM users WHERE org_id = ? AND role = 'supervisor'",
+    orgId,
+  );
+  const actorId = operator?.id ?? supervisor?.id;
+  if (!actorId) throw new Error("seed history needs at least one user");
 
-  const liveLocations = [
-    { id: "live-l-term", code: "TERM-SV", name: "Sullom Voe Terminal", kind: "terminal", cap: null },
-    { id: "live-l-tk101", code: "TK-101", name: "Tank 101 — Crude", kind: "tank", cap: 60_000 },
-    { id: "live-l-tk102", code: "TK-102", name: "Tank 102 — Diesel", kind: "tank", cap: 45_000 },
-    { id: "live-l-vsl", code: "VSL-ATLANTIC", name: "MT Atlantic Dawn", kind: "vessel", cap: 90_000 },
-    { id: "live-l-w1", code: "W-14/9-A", name: "Well 14/9-A", kind: "well", cap: null },
-    { id: "live-l-lease", code: "LSE-PL208", name: "Licence PL208", kind: "lease", cap: null },
-  ];
-  for (const l of liveLocations) {
-    run(
-      db,
-      "INSERT INTO locations (id,tenant_id,code,name,kind,capacity_m3) VALUES (?,?,?,?,?,?)",
-      l.id,
-      "t-live",
-      l.code,
-      l.name,
-      l.kind,
-      l.cap,
-    );
-  }
+  tx(() => {
+    for (const plan of HISTORY) {
+      const unitId = unitIds.get(plan.unit)!;
+      const unit = one<UnitDbRow>("SELECT * FROM units WHERE id = ?", unitId)!;
+      const { calibration } = loadCalibration(unitId);
 
-  const liveTanks = [
-    { id: "live-tk-101", loc: "live-l-tk101", code: "TK-101", cap: 60_000, density: density15FromApi(38.2) },
-    { id: "live-tk-102", loc: "live-l-tk102", code: "TK-102", cap: 45_000, density: density15FromApi(36.4) },
-  ];
-  for (const t of liveTanks) {
-    run(db, "INSERT INTO tanks VALUES (?,?,?,?,?)", t.id, "t-live", t.loc, t.code, JSON.stringify(strappingTable(t.cap)));
-    run(
-      db,
-      "INSERT INTO tank_gauges (location_id,level_mm,free_water_mm,temp_c,density15,taken_at) VALUES (?,?,?,?,?,?)",
-      t.loc,
-      0,
-      0,
-      15,
-      t.density,
-      now,
-    );
-  }
+      let levelMm = plan.startMm;
+      let tempC = 34.5;
+      for (let i = 0; i < plan.stepMm.length; i += 1) {
+        const step = plan.stepMm[i]!;
+        const movementCode = plan.movement[i]!;
+        const before: Reading = {
+          oilMm: levelMm,
+          waterMm: plan.unit === "KT52" ? 375 : 0,
+          tempC,
+          density15: plan.density,
+        };
+        tempC = Math.round((tempC + (i % 2 === 0 ? -1.2 : 0.9)) * 10) / 10;
+        const after: Reading = {
+          oilMm: levelMm + step,
+          waterMm: before.waterMm,
+          tempC,
+          density15: plan.density,
+        };
+        const computed = computeFor(orgId, unit, calibration, before, after);
+        const businessDate = daysAgo(plan.stepMm.length - i, 5 + (i % 6));
+        docSeq += 1;
 
-  for (const c of counterparties) {
-    run(db, "INSERT INTO counterparties VALUES (?,?,?,?,?)", `live-${c.id}`, "t-live", c.code, c.name, JSON.stringify(c.roles));
-  }
+        const loss = evaluateLoss({
+          direction: movementDirection(orgId, movementIds.get(movementCode)!),
+          netL: computed.netL,
+          netMt: computed.netMt,
+          bookedL: 0,
+          beforeProductL: computed.beforeProductL,
+          tolerancePct: 0.5,
+        });
+        const breach = loss.breach ? 1 : 0;
+        const id = randomUUID();
 
-  // ---- movements ---------------------------------------------------------
-  const crude = densityOf["m-crude"]!;
-  const diesel = densityOf["m-diesel"]!;
-  const jet = densityOf["m-jet"]!;
+        run(
+          `INSERT INTO dips (
+            id, org_id, plant_id, unit_id, doc_no, doc_year, item_no, business_date, shift_code,
+            movement_type_id, status, operator_id, supervisor_id, ot_flag, remarks,
+            before_oil_mm, before_water_mm, before_temp_c, before_density15,
+            before_gross_l, before_water_l, before_roof_l, before_product_l, before_ullage_l,
+            after_oil_mm, after_water_mm, after_temp_c, after_density15,
+            after_gross_l, after_water_l, after_roof_l, after_product_l, after_ullage_l,
+            net_l, net_mt, net_bbl, net_lt, booked_l, vcf, loss_l, loss_mt, loss_pct, tolerance_pct,
+            breach, prev_dip_id, created_by, created_at, posted_at, posted_by, locked, amend_of
+          ) VALUES (${Array.from({ length: 51 }, () => "?").join(",")})`,
+          id, orgId, plantId, unitId, String(docSeq), String(businessDate.getUTCFullYear()), 1,
+          businessDate.toISOString().slice(0, 10), shiftCodes[i % shiftCodes.length]!,
+          movementIds.get(movementCode)!, "posted", actorId, supervisor?.id ?? null, 0,
+          movementCode === "Z55" ? "In-house loss observed on shift dip" : null,
+          before.oilMm, before.waterMm, before.tempC, before.density15,
+          computed.beforeGrossL, computed.beforeWaterL, computed.beforeRoofL,
+          computed.beforeProductL, computed.beforeUllageL,
+          after.oilMm, after.waterMm, after.tempC, after.density15,
+          computed.afterGrossL, computed.afterWaterL, computed.afterRoofL,
+          computed.afterProductL, computed.afterUllageL,
+          computed.netL, computed.netMt, computed.netBbl, computed.netLt, 0, computed.vcf,
+          loss.lossL, loss.lossMt, loss.lossPct, 0.5, breach, null, actorId,
+          businessDate.toISOString(), businessDate.toISOString(), actorId, 1, null,
+        );
 
-  const chain: Movement[] = [];
-  let seq = 0;
+        run(
+          `INSERT INTO dip_lines (id, dip_id, line_no, material_id, counterparty_id, volume_l, mt, bbl, lt, note)
+           VALUES (?,?,?,?,?,?,?,?,?,?)`,
+          randomUUID(), id, 1, materialIds.get(plan.material)!, counterpartyIds.get(plan.counterparty) ?? null,
+          computed.netL, computed.netMt, computed.netBbl, computed.netLt, null,
+        );
 
-  const post = (input: {
-    kind: "receipt" | "issue" | "transfer" | "adjustment";
-    materialId: string;
-    from?: string;
-    to?: string;
-    volumeM3: number;
-    tempC: number;
-    density15: number;
-    occurredAt: string;
-    reference: string;
-  }) => {
-    const movement = appendMovement(chain, {
-      id: `mv-${++seq}`,
-      kind: input.kind,
-      materialId: input.materialId,
-      occurredAt: input.occurredAt,
-      ...(input.from ? { fromLocation: input.from } : {}),
-      ...(input.to ? { toLocation: input.to } : {}),
-      observedVolumeM3: input.volumeM3,
-      observedTempC: input.tempC,
-      density15KgM3: input.density15,
-      reference: input.reference,
-    });
-    chain.push(movement);
-    run(
-      db,
-      `INSERT INTO movements (id,tenant_id,seq,kind,material_id,from_location_id,to_location_id,
-        observed_volume_m3,observed_temp_c,density15,volume15_m3,mass_kg,ctl,occurred_at,reference,prev_hash,hash)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      movement.id,
-      "t-demo",
-      seq,
-      movement.kind,
-      movement.materialId,
-      movement.fromLocation ?? null,
-      movement.toLocation ?? null,
-      movement.observedVolumeM3,
-      movement.observedTempC,
-      movement.density15KgM3,
-      movement.volume15M3,
-      movement.massKg,
-      movement.ctl,
-      movement.occurredAt,
-      movement.reference ?? null,
-      movement.prevHash,
-      movement.hash,
-    );
-  };
-
-  // Opening stock is a movement like any other: the ledger is the only truth.
-  const opening = [
-    { materialId: "m-crude", to: "l-tk101", volumeM3: 30_000, tempC: 27.1, density15: crude },
-    { materialId: "m-diesel", to: "l-tk102", volumeM3: 24_000, tempC: 22.0, density15: diesel },
-    { materialId: "m-crude", to: "l-tk103", volumeM3: 30_000, tempC: 26.5, density15: crude },
-    { materialId: "m-jet", to: "l-tk104", volumeM3: 12_000, tempC: 21.2, density15: jet },
-  ];
-  for (const o of opening) {
-    post({
-      kind: "receipt",
-      materialId: o.materialId,
-      to: o.to,
-      volumeM3: o.volumeM3,
-      tempC: o.tempC,
-      density15: o.density15,
-      occurredAt: iso(31, 0),
-      reference: "OPENING-BALANCE",
-    });
-  }
-
-  for (let d = 30; d >= 0; d--) {
-    const produced = 1_180 + ((d * 37) % 90);
-    post({
-      kind: "receipt",
-      materialId: "m-crude",
-      to: "l-batt",
-      volumeM3: produced,
-      tempC: 61.5,
-      density15: crude,
-      occurredAt: iso(d, 5),
-      reference: `PROD-${iso(d, 5).slice(0, 10)}`,
-    });
-    if (d % 2 === 0) {
-      post({
-        kind: "transfer",
-        materialId: "m-crude",
-        from: "l-batt",
-        to: "l-tk101",
-        volumeM3: produced * 1.94,
-        tempC: 44.2,
-        density15: crude,
-        occurredAt: iso(d, 9),
-        reference: `TRF-${iso(d, 9).slice(0, 10)}`,
-      });
+        levelMm += step;
+      }
     }
-  }
 
-  post({
-    kind: "receipt",
-    materialId: "m-diesel",
-    to: "l-tk102",
-    volumeM3: 7_400,
-    tempC: 24.0,
-    density15: diesel,
-    occurredAt: iso(18, 11),
-    reference: "IMP-8841",
+    run(
+      "INSERT INTO audit_log (id, org_id, at, actor_id, actor_name, action, entity, entity_id, detail) VALUES (?,?,?,?,?,?,?,?,?)",
+      randomUUID(), orgId, now(), null, "system", "seed", "org", orgId,
+      JSON.stringify({ tanks: HISTORY.length, references: referencesFor(orgId) }),
+    );
   });
-  post({
-    kind: "receipt",
-    materialId: "m-jet",
-    to: "l-tk104",
-    volumeM3: 4_100,
-    tempC: 22.6,
-    density15: jet,
-    occurredAt: iso(16, 12),
-    reference: "IMP-8852",
-  });
-  post({
-    kind: "issue",
-    materialId: "m-crude",
-    from: "l-tk101",
-    volumeM3: 18_400,
-    tempC: 28.9,
-    density15: crude,
-    occurredAt: iso(11, 19),
-    reference: "SHIP-2401",
-  });
-  post({
-    kind: "issue",
-    materialId: "m-diesel",
-    from: "l-tk102",
-    volumeM3: 6_150,
-    tempC: 23.4,
-    density15: diesel,
-    occurredAt: iso(6, 20),
-    reference: "SHIP-2402",
-  });
-  post({
-    kind: "adjustment",
-    materialId: "m-crude",
-    to: "l-tk103",
-    volumeM3: -64.5,
-    tempC: 26.8,
-    density15: crude,
-    occurredAt: iso(3, 7),
-    reference: "ADJ-SHRINKAGE",
+}
+
+export function seedIfEmpty(): void {
+  const existing = one<{ n: number }>("SELECT COUNT(*) AS n FROM orgs");
+  if (existing && existing.n > 0) return;
+
+  const live = randomUUID();
+  const demo = randomUUID();
+
+  tx(() => {
+    run("INSERT INTO orgs (id, code, name, kind, created_at) VALUES (?,?,?,?,?)", live, "PRL", "Pakistan Refinery Limited", "live", now());
+    run("INSERT INTO orgs (id, code, name, kind, created_at) VALUES (?,?,?,?,?)", demo, "PRL-DEMO", "PRL — Demo Plant", "demo", now());
   });
 
-  // Gauges are derived from the book with a small deliberate drift, so that
-  // reconciliation has a real variance to report rather than a perfect zero.
-  const bookByLocation = new Map(balances(chain).map((b) => [b.locationId, b.volume15M3]));
-  const tankGauges = [
-    { loc: "l-tk101", tank: "tk-101", capacity: 60_000, tempC: 27.4, waterMm: 120, density15: crude, driftPct: 0.18 },
-    { loc: "l-tk102", tank: "tk-102", capacity: 45_000, tempC: 22.1, waterMm: 60, density15: diesel, driftPct: -0.42 },
-    { loc: "l-tk103", tank: "tk-103", capacity: 60_000, tempC: 26.8, waterMm: 90, density15: crude, driftPct: 0.07 },
-    { loc: "l-tk104", tank: "tk-104", capacity: 30_000, tempC: 21.5, waterMm: 30, density15: jet, driftPct: -0.9 },
-  ];
-  for (const g of tankGauges) {
-    const book = bookByLocation.get(g.loc) ?? 0;
-    const physical15 = book * (1 + g.driftPct / 100);
-    const strapping = strappingTable(g.capacity) as StrapPoint[];
-    const spec = { id: g.tank, strapping };
-    // A gauge reports gross level: the water bottom has to be added on top of
-    // the product volume or the drift target is lost inside the water.
-    const waterVolume = volumeFromLevel(spec, g.waterMm);
-    const observed = physical15 / ctl(g.density15, g.tempC) + waterVolume;
-    const levelMm = Math.round(levelFromVolume(spec, observed));
-    run(
-      db,
-      "INSERT INTO tank_gauges (location_id,level_mm,free_water_mm,temp_c,density15,taken_at) VALUES (?,?,?,?,?,?)",
-      g.loc,
-      levelMm,
-      g.waterMm,
-      g.tempC,
-      g.density15,
-      iso(0, 6),
-    );
-  }
+  seedOrg({ id: live, kind: "live", withHistory: false });
+  seedOrg({ id: demo, kind: "demo", withHistory: true });
 
-  // ---- nominations & tickets --------------------------------------------
-  const nominations = [
-    {
-      id: "nom-2401",
-      code: "NOM-2401",
-      material: "m-diesel",
-      from: "l-tk102",
-      to: "l-vsl",
-      cp: "cp-shell",
-      volume: 9_500,
-      start: iso(3, 0),
-      end: iso(1, 23),
-      tol: 2,
-      tickets: [
-        { code: "TKT-9001", at: iso(2, 4), gross: 4_760, water: 12, temp: 24.1 },
-        { code: "TKT-9002", at: iso(2, 14), gross: 4_745, water: 8, temp: 24.4 },
-      ],
-    },
-    {
-      id: "nom-2402",
-      code: "NOM-2402",
-      material: "m-crude",
-      from: "l-tk101",
-      to: "l-vsl",
-      cp: "cp-vitol",
-      volume: 18_000,
-      start: iso(6, 0),
-      end: iso(4, 23),
-      tol: 1.5,
-      tickets: [
-        { code: "TKT-9010", at: iso(5, 2), gross: 6_120, water: 40, temp: 28.2 },
-        { code: "TKT-9011", at: iso(5, 10), gross: 6_090, water: 35, temp: 28.6 },
-        { code: "TKT-9012", at: iso(5, 18), gross: 6_140, water: 38, temp: 28.9 },
-      ],
-    },
-    {
-      id: "nom-2403",
-      code: "NOM-2403",
-      material: "m-crude",
-      from: "l-batt",
-      to: "l-tk103",
-      cp: "cp-bp",
-      volume: 8_000,
-      start: iso(9, 0),
-      end: iso(7, 23),
-      tol: 1,
-      tickets: [
-        { code: "TKT-9020", at: iso(8, 6), gross: 3_880, water: 60, temp: 45.0 },
-        { code: "TKT-9021", at: iso(8, 16), gross: 3_820, water: 55, temp: 45.4 },
-      ],
-    },
-    {
-      id: "nom-2404",
-      code: "NOM-2404",
-      material: "m-jet",
-      from: "l-tk104",
-      to: "l-vsl",
-      cp: "cp-shell",
-      volume: 5_000,
-      start: iso(0, 0),
-      end: iso(-2, 23),
-      tol: 2,
-      tickets: [],
-    },
-    {
-      id: "nom-2405",
-      code: "NOM-2405",
-      material: "m-diesel",
-      from: "l-tk102",
-      to: "l-tk104",
-      cp: "cp-nord",
-      volume: 3_000,
-      start: iso(12, 0),
-      end: iso(11, 23),
-      tol: 2,
-      tickets: [{ code: "TKT-9030", at: iso(10, 3), gross: 2_980, water: 5, temp: 22.8 }],
-    },
-  ];
-
-  for (const n of nominations) {
-    run(
-      db,
-      `INSERT INTO nominations (id,tenant_id,code,material_id,from_location_id,to_location_id,counterparty_id,
-        nominated_volume15_m3,window_start,window_end,tolerance_pct,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      n.id,
-      "t-demo",
-      n.code,
-      n.material,
-      n.from,
-      n.to,
-      n.cp,
-      n.volume,
-      n.start,
-      n.end,
-      n.tol,
-      iso(13, 9),
-    );
-    let i = 0;
-    for (const t of n.tickets) {
-      run(
-        db,
-        "INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
-        `tkt-${n.id}-${++i}`,
-        "t-demo",
-        n.id,
-        t.code,
-        t.at,
-        t.gross,
-        t.water,
-        t.temp,
-        densityOf[n.material]!,
-      );
-    }
-  }
-
-  // ---- contracts, quotes, invoices --------------------------------------
-  const contracts = [
-    {
-      id: "ctr-sale-1",
-      code: "CTR-S-1001",
-      type: "sale",
-      cp: "cp-shell",
-      material: "m-crude",
-      volume15: 30_000,
-      pricing: { kind: "index", index: "BRENT", premiumPerBbl: 0.85 },
-      incoterm: "FOB",
-      currency: "USD",
-      tol: 2,
-    },
-    {
-      id: "ctr-sale-2",
-      code: "CTR-S-1002",
-      type: "sale",
-      cp: "cp-vitol",
-      material: "m-diesel",
-      volume15: 12_000,
-      pricing: { kind: "indexAverage", index: "BRENT", premiumPerBbl: 12.5, days: 5 },
-      incoterm: "CIF",
-      currency: "USD",
-      tol: 1.5,
-    },
-    {
-      id: "ctr-buy-1",
-      code: "CTR-P-2001",
-      type: "purchase",
-      cp: "cp-bp",
-      material: "m-jet",
-      volume15: 8_000,
-      pricing: { kind: "fixed", pricePerBbl: 92.4 },
-      incoterm: "FCA",
-      currency: "USD",
-      tol: 3,
-    },
-  ];
-
-  for (const c of contracts) {
-    run(
-      db,
-      `INSERT INTO contracts (id,tenant_id,code,type,counterparty_id,material_id,volume15_m3,pricing,incoterm,currency,tolerance_pct)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      c.id,
-      "t-demo",
-      c.code,
-      c.type,
-      c.cp,
-      c.material,
-      c.volume15,
-      JSON.stringify(c.pricing),
-      c.incoterm,
-      c.currency,
-      c.tol,
-    );
-  }
-
-  const quotes: { index: string; date: string; price: number }[] = [];
-  for (let d = 20; d >= 0; d--) {
-    const wobble = Math.sin(d / 2.4) * 2.6 + Math.cos(d / 1.7) * 1.1;
-    quotes.push({
-      index: "BRENT",
-      date: iso(d, 0).slice(0, 10),
-      price: Math.round((81.4 + wobble) * 100) / 100,
-    });
-  }
-  for (const q of quotes) {
-    run(db, "INSERT INTO quotes VALUES (?,?,?,?,?)", randomUUID(), "t-demo", q.index, q.date, q.price);
-  }
-
-  const quoteRows = quotes.map((q) => ({ index: q.index, date: q.date, pricePerBbl: q.price }));
-  const deliveryDate = iso(4, 0).slice(0, 10);
-  const invoiceSpecs = [
-    { contract: contracts[0]!, delivered: 29_760, date: deliveryDate },
-    { contract: contracts[1]!, delivered: 12_080, date: deliveryDate },
-  ];
-  for (const spec of invoiceSpecs) {
-    const invoice = invoiceDelivery(
-      {
-        id: spec.contract.id,
-        type: spec.contract.type as "sale" | "purchase",
-        counterpartyId: spec.contract.cp,
-        materialId: spec.contract.material,
-        volume15M3: spec.contract.volume15,
-        pricing: spec.contract.pricing as never,
-        incoterm: spec.contract.incoterm as never,
-        currency: spec.contract.currency,
-        tolerancePct: spec.contract.tol,
-      },
-      spec.delivered,
-      quoteRows,
-      spec.date,
-    );
-    run(
-      db,
-      `INSERT INTO invoices (id,tenant_id,contract_id,delivery_date,delivered_volume_m3,volume_bbl,
-        price_per_bbl,amount_minor,currency,within_tolerance,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      randomUUID(),
-      "t-demo",
-      spec.contract.id,
-      spec.date,
-      invoice.volume15M3,
-      invoice.volumeBbl,
-      invoice.pricePerBbl,
-      invoice.amount.minor,
-      invoice.amount.currency,
-      invoice.withinTolerance ? 1 : 0,
-      iso(3, 15),
-    );
-  }
-
-  // ---- upstream ----------------------------------------------------------
-  const production = [
-    { well: "l-w1", name: "14/9-A", lease: "LSE-PL208", month: "2026-09", oil: 24_800, gas: 31_200, water: 2_100 },
-    { well: "l-w2", name: "14/9-B", lease: "LSE-PL208", month: "2026-09", oil: 18_400, gas: 22_900, water: 3_450 },
-    { well: "l-w1", name: "14/9-A", lease: "LSE-PL208", month: "2026-10", oil: 25_600, gas: 32_800, water: 2_250 },
-    { well: "l-w2", name: "14/9-B", lease: "LSE-PL208", month: "2026-10", oil: 17_900, gas: 21_600, water: 3_900 },
-    { well: "l-w1", name: "14/9-A", lease: "LSE-PL208", month: "2026-11", oil: 26_100, gas: 33_400, water: 2_480 },
-    { well: "l-w2", name: "14/9-B", lease: "LSE-PL208", month: "2026-11", oil: 18_100, gas: 22_100, water: 4_200 },
-  ];
-  for (const p of production) {
-    run(
-      db,
-      "INSERT INTO production VALUES (?,?,?,?,?,?,?,?,?)",
-      randomUUID(),
-      "t-demo",
-      p.well,
-      p.name,
-      p.lease,
-      p.month,
-      p.oil,
-      p.gas,
-      p.water,
-    );
-  }
-
-  const interests = [
-    { lease: "LSE-PL208", owner: "PRL", name: "PRL Energy", interest: 0.55 },
-    { lease: "LSE-PL208", owner: "PARTNER-A", name: "Northwind Petroleum", interest: 0.3 },
-    { lease: "LSE-PL208", owner: "PARTNER-B", name: "Caledonia Resources", interest: 0.15 },
-  ];
-  for (const i of interests) {
-    run(db, "INSERT INTO interests VALUES (?,?,?,?,?,?)", randomUUID(), "t-demo", i.lease, i.owner, i.name, i.interest);
-  }
-
-  const jvs = [
-    {
-      id: "jv-pl208",
-      code: "JV-PL208",
-      name: "PL208 Joint Venture",
-      partners: [
-        { ownerId: "PRL", interest: 0.55 },
-        { ownerId: "PARTNER-A", interest: 0.3 },
-        { ownerId: "PARTNER-B", interest: 0.15 },
-      ],
-    },
-    {
-      id: "jv-sv",
-      code: "JV-SV-TERMINAL",
-      name: "Sullom Voe Terminal JV",
-      partners: [
-        { ownerId: "PRL", interest: 0.4 },
-        { ownerId: "PARTNER-A", interest: 0.35 },
-        { ownerId: "PARTNER-B", interest: 0.25 },
-      ],
-    },
-  ];
-  for (const j of jvs) {
-    run(db, "INSERT INTO joint_ventures VALUES (?,?,?,?,?)", j.id, "t-demo", j.code, j.name, JSON.stringify(j.partners));
-  }
-
-  // ---- loss & gain reports ----------------------------------------------
-  const lossReports = [
-    {
-      loc: "l-tk101",
-      mat: "m-crude",
-      start: iso(31, 0),
-      end: iso(1, 23),
-      opening: 30_000,
-      receipts: 34_400,
-      issues: 18_400,
-      closing: 45_880,
-      evap: 38,
-      ocean: 0,
-      pumping: 52,
-      shrinkage: 18,
-      tol: 0.5,
-      note: "Tank 101 monthly stock reconciliation",
-    },
-    {
-      loc: "l-tk102",
-      mat: "m-diesel",
-      start: iso(31, 0),
-      end: iso(1, 23),
-      opening: 24_000,
-      receipts: 7_400,
-      issues: 6_150,
-      closing: 25_235,
-      evap: 6,
-      ocean: 0,
-      pumping: 7,
-      shrinkage: 2,
-      tol: 0.5,
-      note: "Tank 102 monthly stock reconciliation",
-    },
-    {
-      loc: "l-tk103",
-      mat: "m-crude",
-      start: iso(31, 0),
-      end: iso(1, 23),
-      opening: 30_000,
-      receipts: 0,
-      issues: 0,
-      closing: 29_935,
-      evap: 22,
-      ocean: 0,
-      pumping: 0,
-      shrinkage: 8,
-      tol: 0.5,
-      note: "Tank 103 — static tank, loss not fully explained",
-    },
-    {
-      loc: "l-tk104",
-      mat: "m-jet",
-      start: iso(31, 0),
-      end: iso(1, 23),
-      opening: 12_000,
-      receipts: 4_100,
-      issues: 0,
-      closing: 16_090,
-      evap: 4,
-      ocean: 0,
-      pumping: 0,
-      shrinkage: 1,
-      tol: 0.5,
-      note: "Tank 104 monthly stock reconciliation",
-    },
-    {
-      loc: "l-vsl",
-      mat: "m-crude",
-      start: iso(11, 0),
-      end: iso(6, 23),
-      opening: 0,
-      receipts: 18_400,
-      issues: 18_270,
-      closing: 0,
-      evap: 0,
-      ocean: 128,
-      pumping: 0,
-      shrinkage: 0,
-      tol: 0.5,
-      note: "SHIP-2401 — Sullom Voe to Rotterdam, in-transit loss",
-    },
-  ];
-
-  for (const l of lossReports) {
-    run(
-      db,
-      `INSERT INTO loss_reports (id,tenant_id,location_id,material_id,period_start,period_end,
-        opening_m3,receipts_m3,issues_m3,closing_m3,evaporative_m3,ocean_m3,pumping_m3,shrinkage_m3,
-        tolerance_pct,note,created_at,created_by)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      randomUUID(),
-      "t-demo",
-      l.loc,
-      l.mat,
-      l.start,
-      l.end,
-      l.opening,
-      l.receipts,
-      l.issues,
-      l.closing,
-      l.evap,
-      l.ocean,
-      l.pumping,
-      l.shrinkage,
-      l.tol,
-      l.note,
-      iso(1, 8),
-      "u-ops",
-    );
-  }
-
-  // ---- plant runs --------------------------------------------------------
-  const runs = [
-    {
-      code: "CDU-2601",
-      plant: "Crude Distillation Unit 1",
-      start: iso(2, 6),
-      end: iso(2, 18),
-      intake: 28_500,
-      fuel: 9.3,
-      diet: [
-        { code: "BRENT", name: "Brent Blend", share: 62, api: 38.2, sulphur: 0.37 },
-        { code: "ARAB-H", name: "Arab Heavy", share: 38, api: 27.7, sulphur: 2.9 },
-      ],
-      yields: [
-        { code: "LPG", name: "LPG", pct: 2.8 },
-        { code: "NAPHTHA", name: "Naphtha", pct: 17.5 },
-        { code: "JET", name: "Jet A-1", pct: 10.8 },
-        { code: "DIESEL", name: "Diesel", pct: 26.4 },
-        { code: "VGO", name: "VGO", pct: 33.2 },
-      ],
-      note: "Baseline day, light-heavy blend",
-    },
-    {
-      code: "CDU-2602",
-      plant: "Crude Distillation Unit 1",
-      start: iso(1, 6),
-      end: iso(1, 18),
-      intake: 29_200,
-      fuel: 9.0,
-      diet: [
-        { code: "BRENT", name: "Brent Blend", share: 55, api: 38.2, sulphur: 0.37 },
-        { code: "ARAB-H", name: "Arab Heavy", share: 45, api: 27.7, sulphur: 2.9 },
-      ],
-      yields: [
-        { code: "LPG", name: "LPG", pct: 2.6 },
-        { code: "NAPHTHA", name: "Naphtha", pct: 16.9 },
-        { code: "JET", name: "Jet A-1", pct: 10.5 },
-        { code: "DIESEL", name: "Diesel", pct: 26.9 },
-        { code: "VGO", name: "VGO", pct: 34.1 },
-      ],
-      note: "Heavier diet, higher VGO make",
-    },
-  ];
-
-  for (const r of runs) {
-    const runId = randomUUID();
-    run(
-      db,
-      `INSERT INTO plant_runs (id,tenant_id,code,plant,started_at,ended_at,intake_m3,intake_temp_c,
-        fuel_loss_pct,note,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      runId,
-      "t-demo",
-      r.code,
-      r.plant,
-      r.start,
-      r.end,
-      r.intake,
-      15,
-      r.fuel,
-      r.note,
-      iso(1, 19),
-      "u-ops",
-    );
-    for (const c of r.diet) {
-      run(
-        db,
-        "INSERT INTO plant_diet VALUES (?,?,?,?,?,?,?)",
-        randomUUID(),
-        runId,
-        c.code,
-        c.name,
-        c.share,
-        c.api,
-        c.sulphur,
-      );
-    }
-    for (const y of r.yields) {
-      run(
-        db,
-        "INSERT INTO plant_yields VALUES (?,?,?,?,?,?)",
-        randomUUID(),
-        runId,
-        y.code,
-        y.name,
-        y.pct,
-        null,
-      );
-    }
-  }
-
-  // ---- settings & audit --------------------------------------------------
-  const settings: [string, string][] = [
-    ["defaultCurrency", JSON.stringify("USD")],
-    ["vcfTable", JSON.stringify("54B")],
-    ["tankTolerancePct", JSON.stringify(0.5)],
-    ["nominationTolerancePct", JSON.stringify(2)],
-    ["demoReadOnly", JSON.stringify(true)],
-  ];
-  for (const [key, value] of settings) {
-    run(db, "INSERT INTO settings VALUES (?,?,?,?,?)", "t-demo", key, value, now, "system:seed");
-    run(db, "INSERT INTO settings VALUES (?,?,?,?,?)", "t-live", key, value, now, "system:seed");
-  }
-
-  const audit = [
-    { actor: "system:seed", action: "tenant.created", detail: { tenant: "North Sea Demo" } },
-    { actor: "system:seed", action: "settings.initialised", detail: { keys: settings.length } },
-    { actor: "admin@prl.example", action: "auth.login", detail: { ip: "10.0.4.19" } },
-  ];
-  for (const a of audit) {
-    run(db, "INSERT INTO audit_log VALUES (?,?,?,?,?,?)", randomUUID(), "t-demo", iso(1, 7), a.actor, a.action, JSON.stringify(a.detail));
-  }
+  console.log("seeded live and demo organisations");
 }

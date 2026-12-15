@@ -1,18 +1,21 @@
 /**
  * Unit of measure conversions.
  *
- * All factors are exact by definition where the standard defines them exactly
- * (1 US gallon = 231 in³ = 3.785411784 L, 1 bbl = 42 US gal, 1 lb = 0.45359237 kg).
+ * Factors are exact where the standard defines them exactly:
+ *   1 US gallon = 231 in³ = 3.785411784 L
+ *   1 bbl       = 42 US gal
+ *   1 lb        = 0.45359237 kg
+ *   1 long ton  = 2240 lb
  */
 
 export type VolumeUnit = "L" | "m3" | "bbl" | "galUS";
-export type MassUnit = "kg" | "t" | "lb";
+export type MassUnit = "kg" | "t" | "lt" | "lb";
 
-/** Exact: 231 in³ × 0.0254³ m³/in³ × 1000 L/m³ */
 export const L_PER_GAL_US = 3.785411784;
-/** Exact: 42 US gallons per oil barrel. */
 export const L_PER_BBL = 42 * L_PER_GAL_US;
 export const M3_PER_BBL = L_PER_BBL / 1000;
+export const KG_PER_LB = 0.45359237;
+export const KG_PER_LONG_TON = 2240 * KG_PER_LB;
 
 const VOLUME_IN_L: Record<VolumeUnit, number> = {
   L: 1,
@@ -24,7 +27,8 @@ const VOLUME_IN_L: Record<VolumeUnit, number> = {
 const MASS_IN_KG: Record<MassUnit, number> = {
   kg: 1,
   t: 1000,
-  lb: 0.45359237,
+  lt: KG_PER_LONG_TON,
+  lb: KG_PER_LB,
 };
 
 export function convertVolume(value: number, from: VolumeUnit, to: VolumeUnit): number {
@@ -41,4 +45,14 @@ export function fahrenheitToCelsius(f: number): number {
 
 export function celsiusToFahrenheit(c: number): number {
   return (c * 9) / 5 + 32;
+}
+
+/** Litres → US barrels. */
+export function litresToBbl(l: number): number {
+  return l / L_PER_BBL;
+}
+
+/** Litres → US gallons. */
+export function litresToGal(l: number): number {
+  return l / L_PER_GAL_US;
 }

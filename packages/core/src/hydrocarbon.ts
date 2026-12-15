@@ -116,3 +116,20 @@ export function density15FromObserved(densityObs: number, tempC: number, tol = 1
   }
   throw new Error(`density15FromObserved did not converge after ${maxIter} iterations`);
 }
+
+/**
+ * Volume correction between two arbitrary temperatures.
+ * V_to = V_from · CTL(from→15) / CTL(to→15).
+ *
+ * Reference bases other than 15 °C (60 °F and 85 °F are both used in refinery
+ * dip registers) go through the same expansion model rather than a separate table.
+ */
+export function vcfBetween(density15: number, tempFromC: number, tempToC: number): number {
+  if (tempFromC === tempToC) return 1;
+  return ctl(density15, tempFromC) / ctl(density15, tempToC);
+}
+
+/** Volume at a reference temperature. */
+export function volumeAtTemp(volume: number, density15: number, tempObsC: number, tempRefC: number): number {
+  return volume * vcfBetween(density15, tempObsC, tempRefC);
+}

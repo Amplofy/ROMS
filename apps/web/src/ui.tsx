@@ -1,22 +1,106 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+
+/* ---------- formatting ---------- */
+
+export function n(value: number | null | undefined, digits = 2): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function compact(value: number): string {
+  const abs = Math.abs(value);
+  if (abs >= 1e9) return `${n(value / 1e9, 2)} B`;
+  if (abs >= 1e6) return `${n(value / 1e6, 2)} M`;
+  if (abs >= 1e3) return `${n(value / 1e3, 1)} k`;
+  return n(value, 0);
+}
+
+export function signed(value: number, digits = 2): string {
+  const text = n(Math.abs(value), digits);
+  return value > 0 ? `+${text}` : value < 0 ? `−${text}` : text;
+}
+
+export function dateShort(iso: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso.length <= 10 ? `${iso}T00:00:00Z` : iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "2-digit", timeZone: "UTC" });
+}
+
+export function dateTime(iso: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+export function todayISO(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/* ---------- toasts ---------- */
+
+type ToastKind = "ok" | "bad" | "info";
+interface ToastMessage {
+  id: number;
+  text: string;
+  kind: ToastKind;
+}
+
+let toastSeq = 0;
+const toastListeners = new Set<(messages: ToastMessage[]) => void>();
+let toastMessages: ToastMessage[] = [];
+
+export function toast(text: string, kind: ToastKind = "info"): void {
+  const message = { id: ++toastSeq, text, kind };
+  toastMessages = [...toastMessages, message];
+  toastListeners.forEach((listener) => listener(toastMessages));
+  setTimeout(() => {
+    toastMessages = toastMessages.filter((m) => m.id !== message.id);
+    toastListeners.forEach((listener) => listener(toastMessages));
+  }, 5200);
+}
+
+export function ToastHost() {
+  const [messages, setMessages] = useState<ToastMessage[]>([]);
+  useEffect(() => {
+    toastListeners.add(setMessages);
+    return () => {
+      toastListeners.delete(setMessages);
+    };
+  }, []);
+  return (
+    <div className="toast-stack">
+      {messages.map((m) => (
+        <div key={m.id} className={`toast ${m.kind}`}>
+          {m.text}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ---------- primitives ---------- */
 
 export function Card({
   title,
-  note,
+  actions,
   children,
   padded = true,
+  className = "",
 }: {
   title?: string;
-  note?: ReactNode;
+  actions?: ReactNode;
   children: ReactNode;
   padded?: boolean;
+  className?: string;
 }) {
   return (
-    <section className="card">
-      {title && (
+    <section className={`card ${className}`}>
+      {(title || actions) && (
         <header className="card-head">
-          <span className="card-title">{title}</span>
-          {note && <span className="card-note">{note}</span>}
+          {title && <div className="card-title">{title}</div>}
+          {actions && <div className="card-actions">{actions}</div>}
         </header>
       )}
       <div className={padded ? "card-body" : ""}>{children}</div>
@@ -24,147 +108,132 @@ export function Card({
   );
 }
 
-export function Stat({ k, v, u, sub }: { k: string; v: string; u?: string; sub?: ReactNode }) {
+export function Kpi({ label, value, unit, sub }: { label: string; value: string; unit?: string; sub?: string }) {
   return (
-    <div className="stat">
-      <div className="k">{k}</div>
-      <div className="v">
-        {v}
-        {u && <span className="u">{u}</span>}
+    <div className="kpi">
+      <div className="k-label">{label}</div>
+      <div className="k-value">
+        {value}
+        {unit && <span className="k-unit">{unit}</span>}
       </div>
-      {sub && <div className="sub">{sub}</div>}
+      {sub && <div className="k-sub">{sub}</div>}
     </div>
   );
 }
 
-export function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "neutral"; children: ReactNode }) {
+export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      {children}
+      {hint && <span className="hint">{hint}</span>}
+    </div>
+  );
+}
+
+export function Badge({ tone = "info", children }: { tone?: "ok" | "warn" | "bad" | "info"; children: ReactNode }) {
   return <span className={`badge ${tone}`}>{children}</span>;
 }
 
-export function Bar({ pct, tone = "" }: { pct: number; tone?: "" | "teal" | "red" }) {
-  return (
-    <div className={`bar ${tone}`}>
-      <span style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
-    </div>
-  );
+export function Banner({ tone = "warn", children }: { tone?: "ok" | "warn" | "bad"; children: ReactNode }) {
+  return <div className={`banner ${tone}`}>{children}</div>;
 }
 
-export function Sparkline({ values, height = 60 }: { values: number[]; height?: number }) {
-  if (values.length < 2) return <div className="faint">no data</div>;
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const span = max - min || 1;
-  const points = values
-    .map((v, i) => {
-      const x = (i / (values.length - 1)) * 100;
-      const y = height - ((v - min) / span) * (height - 8) - 4;
-      return `${x.toFixed(2)},${y.toFixed(2)}`;
-    })
-    .join(" ");
-
-  return (
-    <svg className="spark" viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <polyline points={points} fill="none" stroke="var(--amber)" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
-    </svg>
-  );
-}
-
-export function KV({ k, v }: { k: string; v: ReactNode }) {
-  return (
-    <div className="kv">
-      <span className="k">{k}</span>
-      <span className="v">{v}</span>
-    </div>
-  );
-}
-
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty">{children}</div>;
-}
-
-export function Field({
-  label,
-  hint,
-  children,
-  span = 1,
+export function Readout({
+  rows,
 }: {
-  label: string;
-  hint?: string;
-  children: ReactNode;
-  span?: 1 | 2 | 3;
+  rows: Array<{ label: string; value: ReactNode; emphasis?: boolean; head?: boolean; className?: string }>;
 }) {
   return (
-    <label className={`field span-${span}`}>
-      <span className="field-label">{label}</span>
-      {children}
-      {hint && <span className="field-hint">{hint}</span>}
-    </label>
+    <div className="readout">
+      {rows.map((row, index) => (
+        <div
+          key={`${row.label}-${index}`}
+          className={`readout-row${row.head ? " head" : ""}${row.emphasis ? " emphasis" : ""}`}
+        >
+          <span className="lbl">{row.label}</span>
+          <span className={`val ${row.className ?? ""}`}>{row.value}</span>
+        </div>
+      ))}
+    </div>
   );
 }
 
-/**
- * Entry panel: owns the submit lifecycle so every form reports errors, success and
- * a read-only reason the same way.
- */
-export function EntryForm({
+export function Drawer({
   title,
-  note,
-  submitLabel = "Save",
-  onSubmit,
-  onDone,
-  disabledReason,
+  subtitle,
+  onClose,
+  headActions,
+  foot,
   children,
 }: {
   title: string;
-  note?: ReactNode;
-  submitLabel?: string;
-  onSubmit: () => Promise<string | void>;
-  onDone?: () => void;
-  disabledReason?: string;
+  subtitle?: string;
+  onClose: () => void;
+  headActions?: ReactNode;
+  foot?: ReactNode;
   children: ReactNode;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [ok, setOk] = useState<string | null>(null);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError(null);
-    setOk(null);
-    try {
-      const message = await onSubmit();
-      setOk(message ?? "Saved.");
-      onDone?.();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [onClose]);
 
   return (
-    <form className="card" onSubmit={submit}>
-      <header className="card-head">
-        <span className="card-title">{title}</span>
-        {note && <span className="card-note">{note}</span>}
-      </header>
-      <div className="card-body">
-        {disabledReason ? (
-          <div className="readonly-note">{disabledReason}</div>
-        ) : (
-          <>
-            <div className="form-grid">{children}</div>
-            <div className="form-actions">
-              <button className="btn primary" type="submit" disabled={busy}>
-                {busy ? "saving…" : submitLabel}
-              </button>
-              {error && <span className="form-error">{error}</span>}
-              {ok && <span className="form-ok">{ok}</span>}
-            </div>
-          </>
-        )}
-      </div>
-    </form>
+    <>
+      <div className="scrim" onClick={onClose} />
+      <aside className="drawer" role="dialog" aria-label={title}>
+        <header className="drawer-head">
+          <div>
+            <div className="drawer-title">{title}</div>
+            {subtitle && <div className="drawer-sub">{subtitle}</div>}
+          </div>
+          <div className="spacer" />
+          {headActions}
+          <button className="btn icon ghost" onClick={onClose} aria-label="Close">
+            ✕
+          </button>
+        </header>
+        <div className="drawer-body">{children}</div>
+        {foot && <footer className="drawer-foot">{foot}</footer>}
+      </aside>
+    </>
+  );
+}
+
+export function Tabs({
+  tabs,
+  active,
+  onChange,
+}: {
+  tabs: Array<{ key: string; label: string; badge?: string }>;
+  active: string;
+  onChange: (key: string) => void;
+}) {
+  return (
+    <div className="tabs">
+      {tabs.map((tab) => (
+        <button
+          key={tab.key}
+          className={`tab${active === tab.key ? " active" : ""}`}
+          onClick={() => onChange(tab.key)}
+        >
+          {tab.label}
+          {tab.badge ? ` · ${tab.badge}` : ""}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function Bar({ pct, tone }: { pct: number; tone?: "ok" | "bad" }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  return (
+    <div className="bar-track">
+      <div className={`bar-fill ${tone ?? (clamped > 85 ? "bad" : clamped > 0 ? "ok" : "")}`} style={{ width: `${clamped}%` }} />
+    </div>
   );
 }

@@ -1,16 +1,10 @@
-import { openDb } from "./db.ts";
-import { isSeeded, seed } from "./seed.ts";
 import { buildServer } from "./server.ts";
+import { seedIfEmpty } from "./seed.ts";
 
-const port = Number(process.env.PORT ?? 12000);
-const host = process.env.HOST ?? "0.0.0.0";
+const PORT = Number(process.env.PORT ?? 12000);
 
-const db = openDb();
-if (!isSeeded(db)) {
-  seed(db);
-  console.log("seeded demo and live tenants");
-}
+seedIfEmpty();
 
-const app = await buildServer({ db });
-await app.listen({ port, host });
-console.log(`oil-erp listening on http://${host}:${port}`);
+const app = await buildServer();
+await app.listen({ port: PORT, host: "0.0.0.0" });
+console.log(`ROMS listening on http://0.0.0.0:${PORT}`);
