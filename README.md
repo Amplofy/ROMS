@@ -18,15 +18,21 @@ batch reconciliation.
 
 | SAP IS-OIL module | Status | Where |
 | --- | --- | --- |
-| HPM — Hydrocarbon Product Management (UoM, VCF, conversions) | **done (core math)** | `packages/core/src/hydrocarbon.ts`, `units.ts` |
+| HPM — Hydrocarbon Product Management (UoM, VCF, conversions) | **done (core)** | `packages/core/src/hydrocarbon.ts`, `units.ts` |
 | Goods movements / inventory ledger | **done (core)** | `packages/core/src/ledger.ts` |
-| Tank inventory, dip → volume, gain/loss | planned | — |
-| TSW — nominations, tickets, 3-way reconciliation, demurrage | planned | — |
+| Tank inventory, dip → volume, gain/loss | **done (core)** | `packages/core/src/tank.ts` |
+| TSW — nominations, tickets, 3-way reconciliation, demurrage | **done (core)** | `packages/core/src/logistics.ts` |
+| Contracts and index-linked pricing | **done (core)** | `packages/core/src/commercial.ts` |
+| PRA — production & revenue accounting (DOI, royalty, severance) | **done (core)** | `packages/core/src/upstream.ts` |
+| JVA — joint venture cost allocation | **done (core)** | `packages/core/src/upstream.ts` |
+| Settlement / invoicing | **done (core)** | `packages/core/src/commercial.ts`, `money.ts` |
 | Exchanges / buy-sell / loans | planned | — |
-| Contracts and index-linked pricing | planned | — |
-| PRA — production & revenue accounting (wells, DOI, royalty, severance) | planned | — |
-| JVA — joint venture accounting | planned | — |
-| Settlement / invoicing / accruals | planned | — |
+| Multi-currency and FX revaluation | planned | — |
+| Persistence, auth, RBAC, configuration | planned | `apps/` |
+| UI console (tank board, nomination board, trade P&L) | planned | `apps/` |
+
+"Core" means the domain logic exists and is tested as pure functions. It does not yet mean
+there is a database, an API or a screen.
 
 ## Standards implemented
 
@@ -46,8 +52,13 @@ not use for custody transfer until that gap is closed.
 ```
 packages/core/        domain logic, no I/O, no framework
   src/units.ts        exact UoM conversions
+  src/money.ts        integer minor units, single-rounding arithmetic
   src/hydrocarbon.ts  API gravity, density, CTL, fixed-point inversion
   src/ledger.ts       append-only movements, hash chain, balances
+  src/tank.ts         strapping tables, gauge → stock, period reconciliation
+  src/logistics.ts    nomination → ticket → reconciliation, demurrage
+  src/commercial.ts   price formulas, contracts, delivery invoicing
+  src/upstream.ts     production, DOI, royalty/severance, JV allocation
   test/               vitest suites
 ```
 
@@ -55,17 +66,17 @@ packages/core/        domain logic, no I/O, no framework
 
 ```bash
 npm install
-npm test          # 29 tests
+npm test          # 76 tests
 npm run build
 npm run typecheck
 ```
 
 ## Roadmap
 
-1. **Core math** — done.
-2. **Tank inventory** — strapping tables, dip → volume, book vs physical, gain/loss by period.
-3. **Persistence** — Postgres schema for the ledger, append-only, with the hash chain enforced in SQL.
-4. **TSW** — nomination → ticket → reconciliation, tolerance rules, demurrage clock.
-5. **Commercial** — contracts, index-linked price formulas (Platts/Argus), Incoterms, invoices.
-6. **Upstream** — PRA-lite (well/lease production, DOI, royalty and severance) and JVA-lite.
-7. **API + UI** — Fastify API and a React console (tank board, nomination board, trade P&L).
+1. **Core math and domain breadth** — done: conversions, ledger, tanks, logistics, commercial, upstream.
+2. **Platform** — Postgres schema (append-only, hash chain enforced in SQL), Fastify API, sign-in
+   plus demo mode, RBAC where configuration changes require an authorised role and are audited.
+3. **UI console** — tank board, nomination board, contract and invoice screens, production and JV views.
+4. **Depth** — exchanges and loans, multi-currency FX revaluation, scheduling and cargo planning,
+   accruals and period close, reporting.
+5. **Custody-transfer grade** — pressure correction (CPL), 54A/54D tables, certified table validation.
