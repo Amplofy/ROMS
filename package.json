@@ -1,0 +1,19 @@
+{
+  "name": "oil-erp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @oilerp/core",
+    "test": "npm run test -w @oilerp/core",
+    "typecheck": "npm run typecheck -w @oilerp/core"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
