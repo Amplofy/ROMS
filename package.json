@@ -12,7 +12,7 @@
     "start": "npm run build -w @oilerp/core && node apps/server/src/index.ts",
     "dev": "npm run build && node apps/server/src/index.ts",
     "test": "npm run test -w @oilerp/core",
-    "typecheck": "npm run typecheck -w @oilerp/core"
+    "typecheck": "npm run typecheck -w @oilerp/core && npm run typecheck -w @oilerp/web"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

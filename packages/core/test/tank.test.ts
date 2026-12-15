@@ -91,4 +91,11 @@ describe("period reconciliation", () => {
     expect(rec.variancePct).toBe(0);
     expect(rec.withinTolerance).toBe(true);
   });
+
+  it("reports unbooked physical stock as a full variance, not a clean one", () => {
+    const rec = reconcileTank({ openingBookM3: 0, receiptsM3: 0, issuesM3: 0, physicalM3: 15_000 });
+    expect(rec.varianceM3).toBe(15_000);
+    expect(rec.variancePct).toBe(100);
+    expect(rec.withinTolerance).toBe(false);
+  });
 });

@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
+import { post, type Me } from "../api";
 import { api, nf, type Tank } from "../api";
-import { Badge, Bar, Card } from "../ui";
+import { Bar, Card, EntryForm, Field } from "../ui";
 
-export function Tanks() {
+export function Tanks({ me }: { me: Me }) {
+  const canWrite = me.permissions.includes("write");
+  const [draft, setDraft] = useState({ code: "", name: "", capacityM3: "", density15: "855" });
+
   const [tanks, setTanks] = useState<Tank[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -30,7 +34,50 @@ export function Tanks() {
   const totalVol = tanks.reduce((s, t) => s + t.volume15M3, 0);
 
   return (
-    <>
+    <div className="stack">
+      <EntryForm
+        title="Add tank"
+        note="master data"
+        submitLabel="Create tank"
+        disabledReason={canWrite ? undefined : "The demo role is read-only."}
+        onSubmit={async () => {
+          await post("/api/tanks", {
+            code: draft.code,
+            name: draft.name,
+            capacityM3: Number(draft.capacityM3),
+            density15: Number(draft.density15),
+          });
+          setDraft({ code: "", name: "", capacityM3: "", density15: "855" });
+          const next = await api<{ tanks: Tank[] }>("/api/tanks");
+          setTanks(next.tanks);
+          return `Tank ${draft.code.toUpperCase()} created.`;
+        }}
+      >
+        <Field label="Code">
+          <input className="input" value={draft.code} onChange={(e) => setDraft({ ...draft, code: e.target.value })} />
+        </Field>
+        <Field label="Name">
+          <input className="input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+        </Field>
+        <Field label="Capacity m³">
+          <input
+            className="input"
+            type="number"
+            value={draft.capacityM3}
+            onChange={(e) => setDraft({ ...draft, capacityM3: e.target.value })}
+          />
+        </Field>
+        <Field label="Product density @15 °C" hint="seeds the strapping table">
+          <input
+            className="input"
+            type="number"
+            step="0.1"
+            value={draft.density15}
+            onChange={(e) => setDraft({ ...draft, density15: e.target.value })}
+          />
+        </Field>
+      </EntryForm>
+
       <Card title="Tank inventory" note={`${nf(totalVol)} m³ of ${nf(totalCap)} m³ capacity`} padded={false}>
         <table>
           <thead>
@@ -107,6 +154,6 @@ export function Tanks() {
           </div>
         </div>
       </Card>
-    </>
+    </div>
   );
 }

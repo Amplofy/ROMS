@@ -178,3 +178,85 @@ export function formulaText(c: Contract): string {
   if (p.kind === "index") return `${p.index} ${p.premiumPerBbl! >= 0 ? "+" : ""}${nf(p.premiumPerBbl ?? 0, 2)} / bbl`;
   return `${p.index} ${p.days}-day avg ${p.premiumPerBbl! >= 0 ? "+" : ""}${nf(p.premiumPerBbl ?? 0, 2)} / bbl`;
 }
+
+export interface MasterData {
+  materials: { id: string; code: string; name: string; density15: number; api: number }[];
+  locations: { id: string; code: string; name: string; kind: string }[];
+  counterparties: { id: string; code: string; name: string }[];
+}
+
+export function master(): Promise<MasterData> {
+  return api<MasterData>("/api/master");
+}
+
+export interface LossLine {
+  cause: "evaporative" | "ocean" | "pumping" | "shrinkage" | "unaccounted";
+  label: string;
+  volumeM3: number;
+  pctOfLoss: number;
+  pctOfThroughput: number;
+}
+
+export interface LossReport {
+  id: string;
+  locationCode: string;
+  locationName: string;
+  materialCode: string;
+  periodStart: string;
+  periodEnd: string;
+  note: string;
+  evidence: { openingM3: number; receiptsM3: number; issuesM3: number; closingM3: number };
+  throughputM3: number;
+  expectedClosingM3: number;
+  totalLossM3: number;
+  totalLossPct: number;
+  accountedM3: number;
+  unaccountedM3: number;
+  unaccountedPct: number;
+  lines: LossLine[];
+  withinTolerance: boolean;
+  tolerancePct: number;
+  lossPerDayM3: number | null;
+  flags: string[];
+}
+
+export function losses(): Promise<{ reports: LossReport[] }> {
+  return api<{ reports: LossReport[] }>("/api/operations/losses");
+}
+
+export interface PlantProduct {
+  productId: string;
+  name: string;
+  volumePct: number;
+  volume15M3: number;
+  bbl: number;
+  massKg: number;
+}
+
+export interface PlantRun {
+  id: string;
+  code: string;
+  plant: string;
+  startedAt: string;
+  endedAt: string;
+  note: string;
+  components: { crudeId: string; name: string; sharePct: number; api: number; sulphurPct: number }[];
+  yields: { productId: string; name: string; volumePct: number }[];
+  intakeM3: number;
+  intakeBbl: number;
+  intakeMassKg: number;
+  diet: { api: number; density15KgM3: number; sulphurPct: number; costPerBbl: number | null };
+  products: PlantProduct[];
+  productVolumePct: number;
+  fuelLossPct: number;
+  fuelLossM3: number;
+  fuelLossMassKg: number;
+  massClosurePct: number;
+  balanced: boolean;
+  flags: string[];
+  error?: string;
+}
+
+export function plantRuns(): Promise<{ runs: PlantRun[] }> {
+  return api<{ runs: PlantRun[] }>("/api/plant/runs");
+}

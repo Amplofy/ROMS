@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 
 export function Card({
   title,
@@ -80,4 +80,91 @@ export function KV({ k, v }: { k: string; v: ReactNode }) {
 
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
+}
+
+export function Field({
+  label,
+  hint,
+  children,
+  span = 1,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+  span?: 1 | 2 | 3;
+}) {
+  return (
+    <label className={`field span-${span}`}>
+      <span className="field-label">{label}</span>
+      {children}
+      {hint && <span className="field-hint">{hint}</span>}
+    </label>
+  );
+}
+
+/**
+ * Entry panel: owns the submit lifecycle so every form reports errors, success and
+ * a read-only reason the same way.
+ */
+export function EntryForm({
+  title,
+  note,
+  submitLabel = "Save",
+  onSubmit,
+  onDone,
+  disabledReason,
+  children,
+}: {
+  title: string;
+  note?: ReactNode;
+  submitLabel?: string;
+  onSubmit: () => Promise<string | void>;
+  onDone?: () => void;
+  disabledReason?: string;
+  children: ReactNode;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [ok, setOk] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setOk(null);
+    try {
+      const message = await onSubmit();
+      setOk(message ?? "Saved.");
+      onDone?.();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="card" onSubmit={submit}>
+      <header className="card-head">
+        <span className="card-title">{title}</span>
+        {note && <span className="card-note">{note}</span>}
+      </header>
+      <div className="card-body">
+        {disabledReason ? (
+          <div className="readonly-note">{disabledReason}</div>
+        ) : (
+          <>
+            <div className="form-grid">{children}</div>
+            <div className="form-actions">
+              <button className="btn primary" type="submit" disabled={busy}>
+                {busy ? "saving…" : submitLabel}
+              </button>
+              {error && <span className="form-error">{error}</span>}
+              {ok && <span className="form-ok">{ok}</span>}
+            </div>
+          </>
+        )}
+      </div>
+    </form>
+  );
 }

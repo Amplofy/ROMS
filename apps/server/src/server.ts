@@ -8,10 +8,12 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   appendMovement,
   balances,
+  computePlantRun,
   convertVolume,
   distributeRevenue,
   invoiceDelivery,
   leaseTotals,
+  reconcileLoss,
   reconcileNomination,
   reconcileTank,
   tankStock,
@@ -23,6 +25,7 @@ import {
   type Ticket,
 } from "@oilerp/core";
 import { all, one, run, type Row } from "./db.ts";
+import { strappingTable } from "./seed.ts";
 import { can, issueSession, permissionsFor, readSession, verifyPassword, type Permission, type Role, type Session } from "./auth.ts";
 
 const COOKIE = "session";
@@ -121,8 +124,8 @@ function tanksWithStock(db: DatabaseSync, tenantId: string) {
     const bookM3 = book.get(str(t.location_id)) ?? 0;
     const reconciliation = reconcileTank(
       {
-        openingBookM3: 0,
-        receiptsM3: bookM3,
+        openingBookM3: bookM3,
+        receiptsM3: 0,
         issuesM3: 0,
         physicalM3: stock.volume15M3,
       },
@@ -747,10 +750,577 @@ export async function buildServer({ db }: Ctx): Promise<FastifyInstance> {
     };
   });
 
+  // ---- master data for form controls -------------------------------------
+  app.get("/api/master", async (req, reply) => {
+    const session = requireSession(req, reply);
+    if (!session) return;
+
+    return {
+      materials: all(db, "SELECT id, code, name, density15, api FROM materials WHERE tenant_id = ? ORDER BY code", session.tenantId).map(
+        (r: Row) => ({ id: str(r.id), code: str(r.code), name: str(r.name), density15: num(r.density15), api: num(r.api) }),
+      ),
+      locations: all(db, "SELECT id, code, name, kind FROM locations WHERE tenant_id = ? ORDER BY code", session.tenantId).map((r: Row) => ({
+        id: str(r.id),
+        code: str(r.code),
+        name: str(r.name),
+        kind: str(r.kind),
+      })),
+      counterparties: all(db, "SELECT id, code, name FROM counterparties WHERE tenant_id = ? ORDER BY name", session.tenantId).map(
+        (r: Row) => ({ id: str(r.id), code: str(r.code), name: str(r.name) }),
+      ),
+    };
+  });
+
+  // ---- tanks: create and gauge -------------------------------------------
+  app.post("/api/tanks", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const code = str(body.code).trim().toUpperCase();
+    const capacity = num(body.capacityM3);
+
+    if (!code) return deny(reply, 400, "tank code is required");
+    if (!(capacity > 0)) return deny(reply, 400, "capacity must be greater than zero");
+    if (one(db, "SELECT id FROM tanks WHERE tenant_id = ? AND code = ?", session.tenantId, code)) {
+      return deny(reply, 409, `tank ${code} already exists`);
+    }
+
+    const locationId = randomUUID();
+    run(
+      db,
+      "INSERT INTO locations (id,tenant_id,code,name,kind,capacity_m3) VALUES (?,?,?,?,?,?)",
+      locationId,
+      session.tenantId,
+      code,
+      str(body.name) || `Tank ${code}`,
+      "tank",
+      capacity,
+    );
+    run(
+      db,
+      "INSERT INTO tanks (id,tenant_id,location_id,code,strapping) VALUES (?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      locationId,
+      code,
+      JSON.stringify(strappingTable(capacity)),
+    );
+    run(
+      db,
+      "INSERT INTO tank_gauges (location_id,level_mm,free_water_mm,temp_c,density15,taken_at) VALUES (?,?,?,?,?,?)",
+      locationId,
+      0,
+      0,
+      15,
+      num(body.density15) || 850,
+      new Date().toISOString(),
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "tank.created",
+      JSON.stringify({ code, capacityM3: capacity }),
+    );
+
+    return { ok: true, locationId, code, capacityM3: capacity };
+  });
+
+  app.put("/api/tanks/:code/gauge", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const params = req.params as { code: string };
+    const tank = one(db, "SELECT * FROM tanks WHERE tenant_id = ? AND code = ?", session.tenantId, params.code.toUpperCase());
+    if (!tank) return deny(reply, 404, "unknown tank");
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const levelMm = num(body.levelMm);
+    const freeWaterMm = num(body.freeWaterMm);
+    const tempC = num(body.tempC);
+    const density15 = num(body.density15);
+
+    if (levelMm < 0) return deny(reply, 400, "level cannot be negative");
+    if (freeWaterMm < 0) return deny(reply, 400, "free water cannot be negative");
+    if (freeWaterMm > levelMm) return deny(reply, 400, "free water cannot exceed the total level");
+    if (!(density15 > 500 && density15 < 1200)) return deny(reply, 400, "density at 15 °C looks out of range");
+    if (!Number.isFinite(tempC) || tempC < -50 || tempC > 90) return deny(reply, 400, "temperature looks out of range");
+
+    const locationId = str(tank.location_id);
+    const strapping = JSON.parse(str(tank.strapping)) as StrapPoint[];
+    const stock = tankStock({ id: str(tank.id), strapping }, { levelMm, freeWaterMm, tempC, density15KgM3: density15 });
+
+    run(
+      db,
+      `INSERT INTO tank_gauges (location_id,level_mm,free_water_mm,temp_c,density15,taken_at) VALUES (?,?,?,?,?,?)
+       ON CONFLICT(location_id) DO UPDATE SET level_mm=excluded.level_mm, free_water_mm=excluded.free_water_mm,
+         temp_c=excluded.temp_c, density15=excluded.density15, taken_at=excluded.taken_at`,
+      locationId,
+      levelMm,
+      freeWaterMm,
+      tempC,
+      density15,
+      new Date().toISOString(),
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "tank.gauged",
+      JSON.stringify({ code: str(tank.code), levelMm, volume15M3: stock.volume15M3 }),
+    );
+
+    return { ok: true, levelMm, volume15M3: stock.volume15M3, massKg: stock.massKg, ctl: stock.ctl };
+  });
+
+  // ---- loss and gain ------------------------------------------------------
+  app.get("/api/operations/losses", async (req, reply) => {
+    const session = requireSession(req, reply);
+    if (!session) return;
+
+    const rows = all(
+      db,
+      `SELECT r.*, l.code AS loc_code, l.name AS loc_name, m.code AS mat_code
+         FROM loss_reports r
+         JOIN locations l ON l.id = r.location_id
+         JOIN materials m ON m.id = r.material_id
+        WHERE r.tenant_id = ?
+        ORDER BY r.period_end DESC, l.code`,
+      session.tenantId,
+    );
+
+    const days = (start: string, end: string) =>
+      Math.max(1, Math.round((Date.parse(end) - Date.parse(start)) / 86_400_000) + 1);
+
+    return {
+      reports: rows.map((r: Row) => {
+        const report = reconcileLoss(
+          {
+            openingM3: num(r.opening_m3),
+            receiptsM3: num(r.receipts_m3),
+            issuesM3: num(r.issues_m3),
+            closingM3: num(r.closing_m3),
+          },
+          {
+            evaporativeM3: num(r.evaporative_m3),
+            oceanM3: num(r.ocean_m3),
+            pumpingM3: num(r.pumping_m3),
+            shrinkageM3: num(r.shrinkage_m3),
+          },
+          num(r.tolerance_pct),
+          days(str(r.period_start), str(r.period_end)),
+        );
+        return {
+          id: str(r.id),
+          locationCode: str(r.loc_code),
+          locationName: str(r.loc_name),
+          materialCode: str(r.mat_code),
+          periodStart: str(r.period_start),
+          periodEnd: str(r.period_end),
+          note: str(r.note),
+          evidence: {
+            openingM3: num(r.opening_m3),
+            receiptsM3: num(r.receipts_m3),
+            issuesM3: num(r.issues_m3),
+            closingM3: num(r.closing_m3),
+          },
+          ...report,
+        };
+      }),
+    };
+  });
+
+  app.post("/api/operations/losses", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const location = one(db, "SELECT id, code FROM locations WHERE id = ? AND tenant_id = ?", str(body.locationId), session.tenantId);
+    if (!location) return deny(reply, 400, "unknown location");
+    const material = one(db, "SELECT id FROM materials WHERE id = ? AND tenant_id = ?", str(body.materialId), session.tenantId);
+    if (!material) return deny(reply, 400, "unknown material");
+
+    const evidence = {
+      openingM3: num(body.openingM3),
+      receiptsM3: num(body.receiptsM3),
+      issuesM3: num(body.issuesM3),
+      closingM3: num(body.closingM3),
+    };
+    const causes = {
+      evaporativeM3: num(body.evaporativeM3),
+      oceanM3: num(body.oceanM3),
+      pumpingM3: num(body.pumpingM3),
+      shrinkageM3: num(body.shrinkageM3),
+    };
+    const tolerance = num(body.tolerancePct) || 0.5;
+
+    try {
+      reconcileLoss(evidence, causes, tolerance);
+    } catch (error) {
+      return deny(reply, 400, error instanceof Error ? error.message : "invalid evidence");
+    }
+
+    const id = randomUUID();
+    run(
+      db,
+      `INSERT INTO loss_reports (id,tenant_id,location_id,material_id,period_start,period_end,
+        opening_m3,receipts_m3,issues_m3,closing_m3,evaporative_m3,ocean_m3,pumping_m3,shrinkage_m3,
+        tolerance_pct,note,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id,
+      session.tenantId,
+      str(location.id),
+      str(material.id),
+      str(body.periodStart) || new Date().toISOString().slice(0, 10),
+      str(body.periodEnd) || new Date().toISOString().slice(0, 10),
+      evidence.openingM3,
+      evidence.receiptsM3,
+      evidence.issuesM3,
+      evidence.closingM3,
+      causes.evaporativeM3,
+      causes.oceanM3,
+      causes.pumpingM3,
+      causes.shrinkageM3,
+      tolerance,
+      str(body.note),
+      new Date().toISOString(),
+      session.sub,
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "loss.reported",
+      JSON.stringify({ id, location: str(location.code) }),
+    );
+
+    return { ok: true, id };
+  });
+
+  // ---- plant operations ---------------------------------------------------
+  const plantRuns = (tenantId: string) => {
+    const rows = all(db, "SELECT * FROM plant_runs WHERE tenant_id = ? ORDER BY started_at DESC", tenantId);
+    return rows.map((r: Row) => {
+      const runId = str(r.id);
+      const components = all(db, "SELECT * FROM plant_diet WHERE run_id = ? ORDER BY share_pct DESC", runId).map((c: Row) => ({
+        crudeId: str(c.crude_code),
+        name: str(c.crude_name),
+        sharePct: num(c.share_pct),
+        api: num(c.api),
+        sulphurPct: num(c.sulphur_pct),
+      }));
+      const yields = all(db, "SELECT * FROM plant_yields WHERE run_id = ? ORDER BY volume_pct DESC", runId).map((y: Row) => ({
+        productId: str(y.product_code),
+        name: str(y.product_name),
+        volumePct: num(y.volume_pct),
+        ...(y.density15 === null ? {} : { density15KgM3: num(y.density15) }),
+      }));
+
+      try {
+        const computed = computePlantRun({
+          intakeM3: num(r.intake_m3),
+          intakeTempC: num(r.intake_temp_c),
+          components,
+          yields,
+          ...(r.fuel_loss_pct === null ? {} : { fuelLossPct: num(r.fuel_loss_pct) }),
+        });
+        return {
+          id: runId,
+          code: str(r.code),
+          plant: str(r.plant),
+          startedAt: str(r.started_at),
+          endedAt: str(r.ended_at),
+          note: str(r.note),
+          components,
+          yields,
+          ...computed,
+        };
+      } catch (error) {
+        return {
+          id: runId,
+          code: str(r.code),
+          plant: str(r.plant),
+          startedAt: str(r.started_at),
+          endedAt: str(r.ended_at),
+          note: str(r.note),
+          components,
+          yields,
+          error: error instanceof Error ? error.message : "run cannot be computed",
+        };
+      }
+    });
+  };
+
+  app.get("/api/plant/runs", async (req, reply) => {
+    const session = requireSession(req, reply);
+    if (!session) return;
+    return { runs: plantRuns(session.tenantId) };
+  });
+
+  app.post("/api/plant/runs", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawComponents = Array.isArray(body.components) ? (body.components as Record<string, unknown>[]) : [];
+    const rawYields = Array.isArray(body.yields) ? (body.yields as Record<string, unknown>[]) : [];
+
+    const components = rawComponents.map((c) => ({
+      crudeId: str(c.crudeId) || str(c.name),
+      name: str(c.name),
+      sharePct: num(c.sharePct),
+      api: num(c.api),
+      sulphurPct: num(c.sulphurPct),
+    }));
+    const yields = rawYields.map((y) => ({
+      productId: str(y.productId) || str(y.name),
+      name: str(y.name),
+      volumePct: num(y.volumePct),
+    }));
+
+    const input = {
+      intakeM3: num(body.intakeM3),
+      components,
+      yields,
+      ...(body.fuelLossPct === undefined || body.fuelLossPct === "" ? {} : { fuelLossPct: num(body.fuelLossPct) }),
+    };
+
+    try {
+      computePlantRun(input);
+    } catch (error) {
+      return deny(reply, 400, error instanceof Error ? error.message : "invalid plant run");
+    }
+
+    const runId = randomUUID();
+    run(
+      db,
+      `INSERT INTO plant_runs (id,tenant_id,code,plant,started_at,ended_at,intake_m3,intake_temp_c,
+        fuel_loss_pct,note,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      runId,
+      session.tenantId,
+      str(body.code) || `RUN-${Date.now().toString(36).toUpperCase()}`,
+      str(body.plant) || "Crude Distillation Unit 1",
+      str(body.startedAt) || new Date().toISOString(),
+      str(body.endedAt) || new Date().toISOString(),
+      input.intakeM3,
+      15,
+      input.fuelLossPct ?? null,
+      str(body.note),
+      new Date().toISOString(),
+      session.sub,
+    );
+    for (const c of components) {
+      run(db, "INSERT INTO plant_diet VALUES (?,?,?,?,?,?,?)", randomUUID(), runId, c.crudeId, c.name, c.sharePct, c.api, c.sulphurPct);
+    }
+    for (const y of yields) {
+      run(db, "INSERT INTO plant_yields VALUES (?,?,?,?,?,?)", randomUUID(), runId, y.productId, y.name, y.volumePct, null);
+    }
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "plant.run",
+      JSON.stringify({ runId, intakeM3: input.intakeM3, components: components.length, yields: yields.length }),
+    );
+
+    return { ok: true, id: runId };
+  });
+
+  // ---- entry: logistics, commercial, upstream ----------------------------
+  app.post("/api/nominations", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const material = one(db, "SELECT id FROM materials WHERE id = ? AND tenant_id = ?", str(body.materialId), session.tenantId);
+    if (!material) return deny(reply, 400, "unknown material");
+    const from = one(db, "SELECT id FROM locations WHERE id = ? AND tenant_id = ?", str(body.fromLocationId), session.tenantId);
+    const to = one(db, "SELECT id FROM locations WHERE id = ? AND tenant_id = ?", str(body.toLocationId), session.tenantId);
+    if (!from || !to) return deny(reply, 400, "unknown route");
+    const counterparty = one(db, "SELECT id FROM counterparties WHERE id = ? AND tenant_id = ?", str(body.counterpartyId), session.tenantId);
+    if (!counterparty) return deny(reply, 400, "unknown counterparty");
+
+    const volume = num(body.nominatedVolume15M3);
+    if (!(volume > 0)) return deny(reply, 400, "nominated volume must be greater than zero");
+
+    const count = one(db, "SELECT COUNT(*) AS n FROM nominations WHERE tenant_id = ?", session.tenantId);
+    const id = randomUUID();
+    run(
+      db,
+      `INSERT INTO nominations (id,tenant_id,code,material_id,from_location_id,to_location_id,counterparty_id,
+        nominated_volume15_m3,window_start,window_end,tolerance_pct,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id,
+      session.tenantId,
+      str(body.code) || `NOM-${2400 + Number(count?.n ?? 0) + 1}`,
+      str(material.id),
+      str(from.id),
+      str(to.id),
+      str(counterparty.id),
+      volume,
+      str(body.windowStart) || new Date().toISOString(),
+      str(body.windowEnd) || new Date().toISOString(),
+      num(body.tolerancePct) || 2,
+      new Date().toISOString(),
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "nomination.created",
+      JSON.stringify({ id, volume15M3: volume }),
+    );
+
+    return { ok: true, id };
+  });
+
+  app.post("/api/nominations/:id/tickets", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const params = req.params as { id: string };
+    const nomination = one(db, "SELECT * FROM nominations WHERE id = ? AND tenant_id = ?", params.id, session.tenantId);
+    if (!nomination) return deny(reply, 404, "unknown nomination");
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const gross = num(body.grossObservedM3);
+    const freeWater = num(body.freeWaterM3);
+    if (!(gross > 0)) return deny(reply, 400, "gross observed volume must be greater than zero");
+    if (freeWater < 0 || freeWater >= gross) return deny(reply, 400, "free water must be between zero and the gross volume");
+
+    const material = one(db, "SELECT density15 FROM materials WHERE id = ?", str(nomination.material_id));
+    const count = one(db, "SELECT COUNT(*) AS n FROM tickets WHERE tenant_id = ? AND nomination_id = ?", session.tenantId, params.id);
+
+    run(
+      db,
+      `INSERT INTO tickets (id,tenant_id,nomination_id,code,measured_at,gross_observed_m3,free_water_m3,temp_c,density15)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      randomUUID(),
+      session.tenantId,
+      params.id,
+      str(body.code) || `TK-${String(Number(count?.n ?? 0) + 1).padStart(2, "0")}`,
+      str(body.measuredAt) || new Date().toISOString(),
+      gross,
+      freeWater,
+      num(body.tempC) || 15,
+      num(body.density15) || num(material?.density15) || 850,
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "ticket.booked",
+      JSON.stringify({ nominationId: params.id, grossObservedM3: gross }),
+    );
+
+    return { ok: true };
+  });
+
+  app.post("/api/contracts", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const counterparty = one(db, "SELECT id FROM counterparties WHERE id = ? AND tenant_id = ?", str(body.counterpartyId), session.tenantId);
+    if (!counterparty) return deny(reply, 400, "unknown counterparty");
+    const material = one(db, "SELECT id FROM materials WHERE id = ? AND tenant_id = ?", str(body.materialId), session.tenantId);
+    if (!material) return deny(reply, 400, "unknown material");
+
+    const volume = num(body.volume15M3);
+    if (!(volume > 0)) return deny(reply, 400, "contract volume must be greater than zero");
+    const type = str(body.type);
+    if (type !== "purchase" && type !== "sale") return deny(reply, 400, "contract type must be purchase or sale");
+
+    const pricing = body.pricing ?? { kind: "fixed", pricePerBbl: num(body.pricePerBbl) };
+    const id = randomUUID();
+    run(
+      db,
+      `INSERT INTO contracts (id,tenant_id,code,type,counterparty_id,material_id,volume15_m3,pricing,incoterm,currency,tolerance_pct)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      id,
+      session.tenantId,
+      str(body.code) || `CTR-${type === "sale" ? "S" : "P"}-${Date.now().toString(36).toUpperCase()}`,
+      type,
+      str(counterparty.id),
+      str(material.id),
+      volume,
+      JSON.stringify(pricing),
+      str(body.incoterm) || "FOB",
+      str(body.currency) || "USD",
+      num(body.tolerancePct) || 2,
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "contract.created",
+      JSON.stringify({ id, type, volume15M3: volume }),
+    );
+
+    return { ok: true, id };
+  });
+
+  app.post("/api/production", async (req, reply) => {
+    const session = requirePermission(req, reply, "write");
+    if (!session) return;
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const month = str(body.month);
+    if (!/^\d{4}-\d{2}$/.test(month)) return deny(reply, 400, "month must be formatted YYYY-MM");
+    const oilBbl = num(body.oilBbl);
+    if (oilBbl < 0) return deny(reply, 400, "oil volume cannot be negative");
+
+    run(
+      db,
+      "INSERT INTO production (id,tenant_id,well_id,well_name,lease_id,month,oil_bbl,gas_mcf,water_bbl) VALUES (?,?,?,?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      str(body.wellId) || str(body.wellName),
+      str(body.wellName) || str(body.wellId),
+      str(body.leaseId) || "LSE-PL208",
+      month,
+      oilBbl,
+      num(body.gasMcf),
+      num(body.waterBbl),
+    );
+    run(
+      db,
+      "INSERT INTO audit_log VALUES (?,?,?,?,?,?)",
+      randomUUID(),
+      session.tenantId,
+      new Date().toISOString(),
+      session.sub,
+      "production.recorded",
+      JSON.stringify({ month, oilBbl }),
+    );
+
+    return { ok: true };
+  });
+
   // ---- static SPA --------------------------------------------------------
   const webDist = resolve(import.meta.dirname, "../../web/dist");
   if (existsSync(webDist)) {
-    await app.register(fastifyStatic, { root: webDist, wildcard: false });
+    await app.register(fastifyStatic, { root: webDist });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith("/api/")) return reply.code(404).send({ error: "not found" });
       return reply.sendFile("index.html");

@@ -137,7 +137,10 @@ export interface TankReconciliation {
 export function reconcileTank(period: TankPeriod, tolerancePct = 0.5): TankReconciliation {
   const expected = period.openingBookM3 + period.receiptsM3 - period.issuesM3;
   const variance = period.physicalM3 - expected;
-  const variancePct = expected === 0 ? 0 : (variance / expected) * 100;
+  // Stock on hand with nothing on the books is a full-variance exception, not a
+  // zero-variance one, so fall back to the physical volume as the reference.
+  const reference = expected === 0 ? period.physicalM3 : expected;
+  const variancePct = reference === 0 ? 0 : (variance / reference) * 100;
   return {
     expectedClosingM3: expected,
     varianceM3: variance,

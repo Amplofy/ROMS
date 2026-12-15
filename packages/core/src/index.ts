@@ -6,3 +6,5 @@ export * from "./tank.js";
 export * from "./logistics.js";
 export * from "./commercial.js";
 export * from "./upstream.js";
+export * from "./losses.js";
+export * from "./plant.js";

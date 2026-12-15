@@ -9,6 +9,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./losses": {
+      "types": "./dist/losses.d.ts",
+      "default": "./dist/losses.js"
+    },
+    "./plant": {
+      "types": "./dist/plant.d.ts",
+      "default": "./dist/plant.js"
     }
   },
   "scripts": {

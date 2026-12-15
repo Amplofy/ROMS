@@ -3,6 +3,8 @@ import { api, post, type Me } from "./api";
 import { Login } from "./pages/Login";
 import { Overview } from "./pages/Overview";
 import { Tanks } from "./pages/Tanks";
+import { Operations } from "./pages/Operations";
+import { Plant } from "./pages/Plant";
 import { Ledger } from "./pages/Ledger";
 import { Logistics } from "./pages/Logistics";
 import { Commercial } from "./pages/Commercial";
@@ -10,10 +12,21 @@ import { Upstream } from "./pages/Upstream";
 import { Admin } from "./pages/Admin";
 import "./styles.css";
 
-type PageKey = "overview" | "tanks" | "ledger" | "logistics" | "commercial" | "upstream" | "admin";
+type PageKey =
+  | "overview"
+  | "movement"
+  | "plant"
+  | "tanks"
+  | "ledger"
+  | "logistics"
+  | "commercial"
+  | "upstream"
+  | "admin";
 
 const PAGES: { key: PageKey; label: string; glyph: string; title: string }[] = [
   { key: "overview", label: "Overview", glyph: "◱", title: "Operations overview" },
+  { key: "movement", label: "Movement", glyph: "⇅", title: "Oil movement & loss" },
+  { key: "plant", label: "Plant", glyph: "⚗", title: "Plant operations" },
   { key: "tanks", label: "Tanks", glyph: "▤", title: "Tank inventory" },
   { key: "ledger", label: "Ledger", glyph: "≡", title: "Movement ledger" },
   { key: "logistics", label: "Logistics", glyph: "⇄", title: "Nominations & tickets" },
@@ -116,11 +129,13 @@ export function App() {
           )}
 
           {page === "overview" && <Overview />}
-          {page === "tanks" && <Tanks />}
+          {page === "movement" && <Operations me={me} />}
+          {page === "plant" && <Plant me={me} />}
+          {page === "tanks" && <Tanks me={me} />}
           {page === "ledger" && <Ledger />}
-          {page === "logistics" && <Logistics />}
-          {page === "commercial" && <Commercial />}
-          {page === "upstream" && <Upstream />}
+          {page === "logistics" && <Logistics me={me} />}
+          {page === "commercial" && <Commercial me={me} />}
+          {page === "upstream" && <Upstream me={me} />}
           {page === "admin" && <Admin me={me} />}
         </div>
       </main>

@@ -25,11 +25,14 @@ batch reconciliation.
 | Contracts and index-linked pricing | **done (core)** | `packages/core/src/commercial.ts` |
 | PRA — production & revenue accounting (DOI, royalty, severance) | **done (core)** | `packages/core/src/upstream.ts` |
 | JVA — joint venture cost allocation | **done (core)** | `packages/core/src/upstream.ts` |
+| Loss / gain decomposition by cause (evaporative, ocean, pumping, shrinkage, unaccounted) | **done** | `packages/core/src/losses.ts` |
+| Plant operations — intake, crude diet, blend properties, yields, throughput | **done** | `packages/core/src/plant.ts` |
 | Settlement / invoicing | **done (core)** | `packages/core/src/commercial.ts`, `money.ts` |
 | Exchanges / buy-sell / loans | planned | — |
 | Multi-currency and FX revaluation | planned | — |
 | Persistence, auth, RBAC, configuration | **done** | `apps/server` |
 | UI console (tank board, nomination board, trade P&L) | **done** | `apps/web` |
+| Data entry for every module (movements, gauges, nominations, tickets, contracts, production, loss reports, plant runs, tanks) | **done** | `apps/web/src/pages` |
 
 "Core" means the domain logic exists and is tested as pure functions. It does not yet mean
 there is a database, an API or a screen.
@@ -94,7 +97,7 @@ each change is written to the audit trail with its previous value.
 npm install
 npm run build     # core (tsc) + web (vite)
 npm start         # http://localhost:12000
-npm test          # 76 tests
+npm test          # 109 tests
 npm run typecheck
 ```
 
@@ -104,20 +107,46 @@ The database is created and seeded on first start under `apps/server/data/` (git
 
 | Tenant | Email | Password | Role |
 | --- | --- | --- | --- |
-| PRL Energy (live, empty) | `admin@prl.example` | `prl-admin-2026` | owner |
-| PRL Energy (live, empty) | `operator@prl.example` | `prl-operator-2026` | operator |
+| PRL Energy (live) | `admin@prl.example` | `prl-admin-2026` | owner |
+| PRL Energy (live) | `operator@prl.example` | `prl-operator-2026` | operator |
 | North Sea Demo | — | "Explore the demo tenant" button | demo (read-only) |
 
 The demo tenant is seeded with 56 movements across a 30-day window, four tanks with strapping
 tables and gauges, five nominations with tickets, three contracts, 21 Brent assessments, two
-invoices, six months of well production, a division of interest and two joint ventures.
+invoices, six months of well production, a division of interest, two joint ventures, five loss
+reports and two crude-unit runs.
+
+The live tenant starts with master data only — materials, counterparties, a terminal, two empty
+tanks and a vessel — so every screen is usable from the first sign-in. Operational records stay
+empty until someone posts them.
+
+## Write paths
+
+Every module has an entry screen, gated on the `write` permission and audited on the way in:
+
+| Screen | Enters | Endpoint |
+| --- | --- | --- |
+| Movement | receipt, issue, transfer, adjustment (negative books a loss), gauge | `POST /api/movements`, `PUT /api/tanks/:code/gauge` |
+| Movement | loss & gain report split by cause, with live tolerance preview | `POST /api/operations/losses` |
+| Plant | crude diet, yield slate, live blend and mass balance before posting | `POST /api/plant/runs` |
+| Tanks | new tank with a generated strapping table and zero gauge | `POST /api/tanks` |
+| Logistics | nomination, ticket against a nomination | `POST /api/nominations`, `POST /api/nominations/:id/tickets` |
+| Commercial | purchase or sale contract | `POST /api/contracts` |
+| Upstream | monthly well production | `POST /api/production` |
+
+The demo role sees the same screens with the forms replaced by a read-only notice, and the API
+rejects writes with 403 regardless of what the client sends.
+
+`GET /api/master` supplies the materials, locations and counterparties that populate every form.
 
 ## Roadmap
 
 1. **Core math and domain breadth** — done: conversions, ledger, tanks, logistics, commercial, upstream.
 2. **Platform** — done: append-only storage, Fastify API, sign-in and demo tenant, RBAC, audited configuration.
-3. **UI console** — done: overview, tank inventory, ledger, nominations, contracts, production, administration.
-4. **Write paths** — post movements and invoice deliveries from the UI (API endpoints exist; screens next).
+3. **UI console** — done: overview, oil movement & loss, plant operations, tank inventory, ledger,
+   nominations, contracts, production, administration.
+4. **Write paths** — done for movements, gauges, loss reports, plant runs, tanks, nominations,
+   tickets, contracts and production. Invoicing a delivery is still API-only.
 5. **Depth** — exchanges and loans, multi-currency FX revaluation, scheduling and cargo planning,
    accruals and period close, reporting.
 6. **Custody-transfer grade** — pressure correction (CPL), 54A/54D tables, certified table validation.

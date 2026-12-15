@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, money, nf, type ProductionPayload } from "../api";
-import { Card, KV } from "../ui";
+import { api, money, nf, post, type Me, type ProductionPayload } from "../api";
+import { Card, EntryForm, Field, KV } from "../ui";
 
 interface JV {
   id: string;
@@ -9,31 +9,111 @@ interface JV {
   partners: { ownerId: string; interest: number }[];
 }
 
-export function Upstream() {
+export function Upstream({ me }: { me: Me }) {
+  const canWrite = me.permissions.includes("write");
   const [data, setData] = useState<ProductionPayload | null>(null);
   const [jvs, setJvs] = useState<JV[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState({
+    wellName: "",
+    leaseId: "LSE-PL208",
+    month: "",
+    oilBbl: "",
+    gasMcf: "",
+    waterBbl: "",
+  });
 
-  useEffect(() => {
+  const reload = () =>
     Promise.all([api<ProductionPayload>("/api/production"), api<{ jointVentures: JV[] }>("/api/jvs")])
       .then(([p, j]) => {
         setData(p);
         setJvs(j.jointVentures);
       })
       .catch((e: Error) => setError(e.message));
+
+  useEffect(() => {
+    void reload();
   }, []);
 
   if (error) return <Card title="Upstream">{error}</Card>;
   if (!data) return <div className="empty">Loading…</div>;
 
+  const productionForm = (
+    <EntryForm
+      title="Record production"
+      note="monthly well volumes"
+      submitLabel="Record month"
+      disabledReason={canWrite ? undefined : "The demo role is read-only."}
+      onSubmit={async () => {
+        await post("/api/production", {
+          wellName: draft.wellName,
+          leaseId: draft.leaseId,
+          month: draft.month,
+          oilBbl: Number(draft.oilBbl),
+          gasMcf: Number(draft.gasMcf),
+          waterBbl: Number(draft.waterBbl),
+        });
+        await reload();
+        return "Production recorded.";
+      }}
+    >
+      <Field label="Well">
+        <input
+          className="input"
+          placeholder="14/9-C"
+          value={draft.wellName}
+          onChange={(e) => setDraft({ ...draft, wellName: e.target.value })}
+        />
+      </Field>
+      <Field label="Lease">
+        <input className="input" value={draft.leaseId} onChange={(e) => setDraft({ ...draft, leaseId: e.target.value })} />
+      </Field>
+      <Field label="Month">
+        <input
+          className="input"
+          type="month"
+          value={draft.month}
+          onChange={(e) => setDraft({ ...draft, month: e.target.value })}
+        />
+      </Field>
+      <Field label="Oil bbl">
+        <input
+          className="input"
+          type="number"
+          value={draft.oilBbl}
+          onChange={(e) => setDraft({ ...draft, oilBbl: e.target.value })}
+        />
+      </Field>
+      <Field label="Gas Mcf">
+        <input
+          className="input"
+          type="number"
+          value={draft.gasMcf}
+          onChange={(e) => setDraft({ ...draft, gasMcf: e.target.value })}
+        />
+      </Field>
+      <Field label="Water bbl">
+        <input
+          className="input"
+          type="number"
+          value={draft.waterBbl}
+          onChange={(e) => setDraft({ ...draft, waterBbl: e.target.value })}
+        />
+      </Field>
+    </EntryForm>
+  );
+
   if (!data.revenue) {
     return (
-      <Card title="Production & revenue">
-        <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
-          No division of interest is configured for this tenant yet. Production accounting needs at least one
-          working-interest owner before revenue can be distributed. The demo tenant shows a fully populated example.
-        </div>
-      </Card>
+      <div className="stack">
+        {productionForm}
+        <Card title="Production & revenue">
+          <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
+            No division of interest is configured for this tenant yet. Production accounting needs at least one
+            working-interest owner before revenue can be distributed. The demo tenant shows a fully populated example.
+          </div>
+        </Card>
+      </div>
     );
   }
 
@@ -43,7 +123,8 @@ export function Upstream() {
   const pct = (v: number) => (gross > 0 ? (v / gross) * 100 : 0);
 
   return (
-    <>
+    <div className="stack">
+      {productionForm}
       <div className="split">
         <Card title="Production by month" note="oil, bbl">
           <div style={{ display: "flex", alignItems: "flex-end", gap: 18, height: 150 }}>
@@ -182,6 +263,6 @@ export function Upstream() {
           </tbody>
         </table>
       </Card>
-    </>
+    </div>
   );
 }

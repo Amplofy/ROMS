@@ -207,6 +207,61 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_tenant_at ON audit_log(tenant_id, at DESC);
+
+CREATE TABLE IF NOT EXISTS loss_reports (
+  id            TEXT PRIMARY KEY,
+  tenant_id     TEXT NOT NULL REFERENCES tenants(id),
+  location_id   TEXT NOT NULL REFERENCES locations(id),
+  material_id   TEXT NOT NULL REFERENCES materials(id),
+  period_start  TEXT NOT NULL,
+  period_end    TEXT NOT NULL,
+  opening_m3    REAL NOT NULL,
+  receipts_m3   REAL NOT NULL,
+  issues_m3     REAL NOT NULL,
+  closing_m3    REAL NOT NULL,
+  evaporative_m3 REAL NOT NULL DEFAULT 0,
+  ocean_m3      REAL NOT NULL DEFAULT 0,
+  pumping_m3    REAL NOT NULL DEFAULT 0,
+  shrinkage_m3  REAL NOT NULL DEFAULT 0,
+  tolerance_pct REAL NOT NULL DEFAULT 0.5,
+  note          TEXT,
+  created_at    TEXT NOT NULL,
+  created_by    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plant_runs (
+  id             TEXT PRIMARY KEY,
+  tenant_id      TEXT NOT NULL REFERENCES tenants(id),
+  code           TEXT NOT NULL,
+  plant          TEXT NOT NULL,
+  started_at     TEXT NOT NULL,
+  ended_at       TEXT NOT NULL,
+  intake_m3      REAL NOT NULL,
+  intake_temp_c  REAL NOT NULL DEFAULT 15,
+  fuel_loss_pct  REAL,
+  note           TEXT,
+  created_at     TEXT NOT NULL,
+  created_by     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plant_diet (
+  id          TEXT PRIMARY KEY,
+  run_id      TEXT NOT NULL REFERENCES plant_runs(id),
+  crude_code  TEXT NOT NULL,
+  crude_name  TEXT NOT NULL,
+  share_pct   REAL NOT NULL,
+  api         REAL NOT NULL,
+  sulphur_pct REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plant_yields (
+  id            TEXT PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES plant_runs(id),
+  product_code  TEXT NOT NULL,
+  product_name  TEXT NOT NULL,
+  volume_pct    REAL NOT NULL,
+  density15     REAL
+);
 `;
 
 export function openDb(path: string = DB_PATH): DatabaseSync {

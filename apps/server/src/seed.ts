@@ -23,7 +23,7 @@ function iso(daysAgo: number, hour = 8): string {
   return d.toISOString();
 }
 
-function strappingTable(capacityM3: number) {
+export function strappingTable(capacityM3: number) {
   return [
     { levelMm: 0, volumeM3: 0 },
     { levelMm: 3000, volumeM3: Math.round(capacityM3 * 0.225) },
@@ -156,6 +156,66 @@ export function seed(db: DatabaseSync): void {
   ];
   for (const c of counterparties) {
     run(db, "INSERT INTO counterparties VALUES (?,?,?,?,?)", c.id, "t-demo", c.code, c.name, JSON.stringify(c.roles));
+  }
+
+  // ---- live tenant master data -------------------------------------------
+  // Configuration, not history. A new tenant starts with its materials, routes,
+  // counterparties and empty tanks in place, and no operational records.
+  for (const m of materials) {
+    run(
+      db,
+      "INSERT INTO materials (id,tenant_id,code,name,density15,api,uom) VALUES (?,?,?,?,?,?,?)",
+      `live-${m.id}`,
+      "t-live",
+      m.code,
+      m.name,
+      density15FromApi(m.api),
+      m.api,
+      "bbl",
+    );
+  }
+
+  const liveLocations = [
+    { id: "live-l-term", code: "TERM-SV", name: "Sullom Voe Terminal", kind: "terminal", cap: null },
+    { id: "live-l-tk101", code: "TK-101", name: "Tank 101 — Crude", kind: "tank", cap: 60_000 },
+    { id: "live-l-tk102", code: "TK-102", name: "Tank 102 — Diesel", kind: "tank", cap: 45_000 },
+    { id: "live-l-vsl", code: "VSL-ATLANTIC", name: "MT Atlantic Dawn", kind: "vessel", cap: 90_000 },
+    { id: "live-l-w1", code: "W-14/9-A", name: "Well 14/9-A", kind: "well", cap: null },
+    { id: "live-l-lease", code: "LSE-PL208", name: "Licence PL208", kind: "lease", cap: null },
+  ];
+  for (const l of liveLocations) {
+    run(
+      db,
+      "INSERT INTO locations (id,tenant_id,code,name,kind,capacity_m3) VALUES (?,?,?,?,?,?)",
+      l.id,
+      "t-live",
+      l.code,
+      l.name,
+      l.kind,
+      l.cap,
+    );
+  }
+
+  const liveTanks = [
+    { id: "live-tk-101", loc: "live-l-tk101", code: "TK-101", cap: 60_000, density: density15FromApi(38.2) },
+    { id: "live-tk-102", loc: "live-l-tk102", code: "TK-102", cap: 45_000, density: density15FromApi(36.4) },
+  ];
+  for (const t of liveTanks) {
+    run(db, "INSERT INTO tanks VALUES (?,?,?,?,?)", t.id, "t-live", t.loc, t.code, JSON.stringify(strappingTable(t.cap)));
+    run(
+      db,
+      "INSERT INTO tank_gauges (location_id,level_mm,free_water_mm,temp_c,density15,taken_at) VALUES (?,?,?,?,?,?)",
+      t.loc,
+      0,
+      0,
+      15,
+      t.density,
+      now,
+    );
+  }
+
+  for (const c of counterparties) {
+    run(db, "INSERT INTO counterparties VALUES (?,?,?,?,?)", `live-${c.id}`, "t-live", c.code, c.name, JSON.stringify(c.roles));
   }
 
   // ---- movements ---------------------------------------------------------
@@ -630,6 +690,208 @@ export function seed(db: DatabaseSync): void {
   ];
   for (const j of jvs) {
     run(db, "INSERT INTO joint_ventures VALUES (?,?,?,?,?)", j.id, "t-demo", j.code, j.name, JSON.stringify(j.partners));
+  }
+
+  // ---- loss & gain reports ----------------------------------------------
+  const lossReports = [
+    {
+      loc: "l-tk101",
+      mat: "m-crude",
+      start: iso(31, 0),
+      end: iso(1, 23),
+      opening: 30_000,
+      receipts: 34_400,
+      issues: 18_400,
+      closing: 45_880,
+      evap: 38,
+      ocean: 0,
+      pumping: 52,
+      shrinkage: 18,
+      tol: 0.5,
+      note: "Tank 101 monthly stock reconciliation",
+    },
+    {
+      loc: "l-tk102",
+      mat: "m-diesel",
+      start: iso(31, 0),
+      end: iso(1, 23),
+      opening: 24_000,
+      receipts: 7_400,
+      issues: 6_150,
+      closing: 25_235,
+      evap: 6,
+      ocean: 0,
+      pumping: 7,
+      shrinkage: 2,
+      tol: 0.5,
+      note: "Tank 102 monthly stock reconciliation",
+    },
+    {
+      loc: "l-tk103",
+      mat: "m-crude",
+      start: iso(31, 0),
+      end: iso(1, 23),
+      opening: 30_000,
+      receipts: 0,
+      issues: 0,
+      closing: 29_935,
+      evap: 22,
+      ocean: 0,
+      pumping: 0,
+      shrinkage: 8,
+      tol: 0.5,
+      note: "Tank 103 — static tank, loss not fully explained",
+    },
+    {
+      loc: "l-tk104",
+      mat: "m-jet",
+      start: iso(31, 0),
+      end: iso(1, 23),
+      opening: 12_000,
+      receipts: 4_100,
+      issues: 0,
+      closing: 16_090,
+      evap: 4,
+      ocean: 0,
+      pumping: 0,
+      shrinkage: 1,
+      tol: 0.5,
+      note: "Tank 104 monthly stock reconciliation",
+    },
+    {
+      loc: "l-vsl",
+      mat: "m-crude",
+      start: iso(11, 0),
+      end: iso(6, 23),
+      opening: 0,
+      receipts: 18_400,
+      issues: 18_270,
+      closing: 0,
+      evap: 0,
+      ocean: 128,
+      pumping: 0,
+      shrinkage: 0,
+      tol: 0.5,
+      note: "SHIP-2401 — Sullom Voe to Rotterdam, in-transit loss",
+    },
+  ];
+
+  for (const l of lossReports) {
+    run(
+      db,
+      `INSERT INTO loss_reports (id,tenant_id,location_id,material_id,period_start,period_end,
+        opening_m3,receipts_m3,issues_m3,closing_m3,evaporative_m3,ocean_m3,pumping_m3,shrinkage_m3,
+        tolerance_pct,note,created_at,created_by)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      randomUUID(),
+      "t-demo",
+      l.loc,
+      l.mat,
+      l.start,
+      l.end,
+      l.opening,
+      l.receipts,
+      l.issues,
+      l.closing,
+      l.evap,
+      l.ocean,
+      l.pumping,
+      l.shrinkage,
+      l.tol,
+      l.note,
+      iso(1, 8),
+      "u-ops",
+    );
+  }
+
+  // ---- plant runs --------------------------------------------------------
+  const runs = [
+    {
+      code: "CDU-2601",
+      plant: "Crude Distillation Unit 1",
+      start: iso(2, 6),
+      end: iso(2, 18),
+      intake: 28_500,
+      fuel: 9.3,
+      diet: [
+        { code: "BRENT", name: "Brent Blend", share: 62, api: 38.2, sulphur: 0.37 },
+        { code: "ARAB-H", name: "Arab Heavy", share: 38, api: 27.7, sulphur: 2.9 },
+      ],
+      yields: [
+        { code: "LPG", name: "LPG", pct: 2.8 },
+        { code: "NAPHTHA", name: "Naphtha", pct: 17.5 },
+        { code: "JET", name: "Jet A-1", pct: 10.8 },
+        { code: "DIESEL", name: "Diesel", pct: 26.4 },
+        { code: "VGO", name: "VGO", pct: 33.2 },
+      ],
+      note: "Baseline day, light-heavy blend",
+    },
+    {
+      code: "CDU-2602",
+      plant: "Crude Distillation Unit 1",
+      start: iso(1, 6),
+      end: iso(1, 18),
+      intake: 29_200,
+      fuel: 9.0,
+      diet: [
+        { code: "BRENT", name: "Brent Blend", share: 55, api: 38.2, sulphur: 0.37 },
+        { code: "ARAB-H", name: "Arab Heavy", share: 45, api: 27.7, sulphur: 2.9 },
+      ],
+      yields: [
+        { code: "LPG", name: "LPG", pct: 2.6 },
+        { code: "NAPHTHA", name: "Naphtha", pct: 16.9 },
+        { code: "JET", name: "Jet A-1", pct: 10.5 },
+        { code: "DIESEL", name: "Diesel", pct: 26.9 },
+        { code: "VGO", name: "VGO", pct: 34.1 },
+      ],
+      note: "Heavier diet, higher VGO make",
+    },
+  ];
+
+  for (const r of runs) {
+    const runId = randomUUID();
+    run(
+      db,
+      `INSERT INTO plant_runs (id,tenant_id,code,plant,started_at,ended_at,intake_m3,intake_temp_c,
+        fuel_loss_pct,note,created_at,created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      runId,
+      "t-demo",
+      r.code,
+      r.plant,
+      r.start,
+      r.end,
+      r.intake,
+      15,
+      r.fuel,
+      r.note,
+      iso(1, 19),
+      "u-ops",
+    );
+    for (const c of r.diet) {
+      run(
+        db,
+        "INSERT INTO plant_diet VALUES (?,?,?,?,?,?,?)",
+        randomUUID(),
+        runId,
+        c.code,
+        c.name,
+        c.share,
+        c.api,
+        c.sulphur,
+      );
+    }
+    for (const y of r.yields) {
+      run(
+        db,
+        "INSERT INTO plant_yields VALUES (?,?,?,?,?,?)",
+        randomUUID(),
+        runId,
+        y.code,
+        y.name,
+        y.pct,
+        null,
+      );
+    }
   }
 
   // ---- settings & audit --------------------------------------------------

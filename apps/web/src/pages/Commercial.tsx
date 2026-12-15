@@ -1,42 +1,141 @@
 import { useEffect, useState } from "react";
-import { api, formulaText, money, nf, shortDate, type Contract, type Quote } from "../api";
-import { Badge, Card, Sparkline } from "../ui";
+import { api, formulaText, master, money, nf, post, shortDate, type Contract, type MasterData, type Me, type Quote } from "../api";
+import { Badge, Card, EntryForm, Field, Sparkline } from "../ui";
 
-export function Commercial() {
+export function Commercial({ me }: { me: Me }) {
+  const canWrite = me.permissions.includes("write");
   const [contracts, setContracts] = useState<Contract[] | null>(null);
   const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [master_, setMaster] = useState<MasterData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState({
+    type: "sale",
+    counterpartyId: "",
+    materialId: "",
+    volume15M3: "",
+    pricePerBbl: "84",
+    incoterm: "FOB",
+    currency: "USD",
+    tolerancePct: "2",
+  });
 
-  useEffect(() => {
+  const reload = () =>
     api<{ contracts: Contract[]; quotes: Quote[] }>("/api/contracts")
       .then((r) => {
         setContracts(r.contracts);
         setQuotes(r.quotes);
       })
       .catch((e: Error) => setError(e.message));
+
+  useEffect(() => {
+    void reload();
+    master()
+      .then(setMaster)
+      .catch((e: Error) => setError(e.message));
   }, []);
 
   if (error) return <Card title="Commercial">{error}</Card>;
   if (!contracts) return <div className="empty">Loading…</div>;
-
-  if (contracts.length === 0) {
-    return (
-      <Card title="Contracts">
-        <div className="muted" style={{ fontSize: 12.5 }}>
-          No contracts yet. Add a purchase or sale contract with a fixed or index-linked price formula, then invoice a
-          delivery against it.
-        </div>
-      </Card>
-    );
-  }
 
   const brent = quotes.filter((q) => q.index === "BRENT");
   const latest = brent[brent.length - 1];
   const first = brent[0];
   const change = latest && first ? ((latest.pricePerBbl - first.pricePerBbl) / first.pricePerBbl) * 100 : 0;
 
+  const readonly = canWrite ? undefined : "The demo role is read-only.";
+
   return (
-    <>
+    <div className="stack">
+      <EntryForm
+        title="Add contract"
+        note="fixed price"
+        submitLabel="Create contract"
+        disabledReason={readonly}
+        onSubmit={async () => {
+          await post("/api/contracts", {
+            type: draft.type,
+            counterpartyId: draft.counterpartyId,
+            materialId: draft.materialId,
+            volume15M3: Number(draft.volume15M3),
+            pricePerBbl: Number(draft.pricePerBbl),
+            incoterm: draft.incoterm,
+            currency: draft.currency,
+            tolerancePct: Number(draft.tolerancePct) || 2,
+          });
+          await reload();
+          return "Contract created.";
+        }}
+      >
+        <Field label="Type">
+          <select className="input" value={draft.type} onChange={(e) => setDraft({ ...draft, type: e.target.value })}>
+            <option value="sale">sale</option>
+            <option value="purchase">purchase</option>
+          </select>
+        </Field>
+        <Field label="Counterparty">
+          <select
+            className="input"
+            value={draft.counterpartyId}
+            onChange={(e) => setDraft({ ...draft, counterpartyId: e.target.value })}
+          >
+            <option value="">select…</option>
+            {(master_?.counterparties ?? []).map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Material">
+          <select className="input" value={draft.materialId} onChange={(e) => setDraft({ ...draft, materialId: e.target.value })}>
+            <option value="">select…</option>
+            {(master_?.materials ?? []).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.code}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Volume m³ @15 °C">
+          <input
+            className="input"
+            type="number"
+            value={draft.volume15M3}
+            onChange={(e) => setDraft({ ...draft, volume15M3: e.target.value })}
+          />
+        </Field>
+        <Field label="Price / bbl">
+          <input
+            className="input"
+            type="number"
+            step="0.01"
+            value={draft.pricePerBbl}
+            onChange={(e) => setDraft({ ...draft, pricePerBbl: e.target.value })}
+          />
+        </Field>
+        <Field label="Incoterm">
+          <select className="input" value={draft.incoterm} onChange={(e) => setDraft({ ...draft, incoterm: e.target.value })}>
+            {["FOB", "CIF", "CFR", "DAP", "FCA"].map((i) => (
+              <option key={i} value={i}>
+                {i}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Currency">
+          <input className="input" value={draft.currency} onChange={(e) => setDraft({ ...draft, currency: e.target.value })} />
+        </Field>
+        <Field label="Tolerance %">
+          <input
+            className="input"
+            type="number"
+            step="0.1"
+            value={draft.tolerancePct}
+            onChange={(e) => setDraft({ ...draft, tolerancePct: e.target.value })}
+          />
+        </Field>
+      </EntryForm>
+
       <div className="split">
         <Card title="Contracts">
           <div className="stack">
@@ -118,6 +217,6 @@ export function Commercial() {
           minor units, so a thousand invoices cannot drift by a cent.
         </div>
       </Card>
-    </>
+    </div>
   );
 }
