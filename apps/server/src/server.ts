@@ -8,6 +8,7 @@ import { registerDips } from "./routes/dips.ts";
 import { registerAdmin } from "./routes/admin.ts";
 import { registerReports } from "./routes/reports.ts";
 import { registerProduction } from "./routes/production.ts";
+import { registerForecast } from "./routes/forecast.ts";
 
 const webDist = resolve(import.meta.dirname, "../../web/dist");
 
@@ -26,6 +27,7 @@ export async function buildServer() {
   registerAdmin(app);
   registerReports(app);
   registerProduction(app);
+  registerForecast(app);
 
   app.get("/api/health", async () => ({ ok: true, app: "ROMS" }));
 

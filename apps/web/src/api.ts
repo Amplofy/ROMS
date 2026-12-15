@@ -289,6 +289,11 @@ export const api = {
     },
     create: (body: unknown) => request<ProductionRun>("/api/production", { method: "POST", body: JSON.stringify(body) }),
   },
+  forecast: (query: { days?: number; rateM3?: number; windowDays?: number } = {}) => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) if (value !== undefined) params.set(key, String(value));
+    return request<ForecastReport>(`/api/forecast?${params.toString()}`);
+  },
   admin: {
     settings: () => request<Record<string, string>>("/api/admin/settings"),
     saveSettings: (body: Record<string, string>) =>
@@ -342,4 +347,33 @@ export interface ProductionFeed {
     closurePct: number;
     products: Array<{ productId: string; name: string; volumeM3: number; bbl: number; massKg: number; plannedPct: number }>;
   };
+}
+
+export interface ForecastSlate {
+  productId: string;
+  name: string;
+  volumePct: number;
+  volume15M3: number;
+  bbl: number;
+  massKg: number;
+}
+
+export interface ForecastBasis {
+  rateM3PerDay: number;
+  rateBblPerDay: number;
+  blendApi: number;
+  blendDensityKgM3: number;
+  products: ForecastSlate[];
+  productVolumePct: number;
+  fuelLossPct: number;
+}
+
+export interface ForecastReport {
+  days: number;
+  windowDays: number;
+  runs: { count: number; from: string | null; to: string | null };
+  observed: ForecastBasis | null;
+  recent: ForecastBasis | null;
+  projection: (ForecastBasis & { days: number; intakeM3: number; intakeBbl: number; fuelLossM3: number; fuelLossMassKg: number; massClosurePct: number; flags: string[] }) | null;
+  cover: { crudeStockM3: number; crudeCapacityM3: number; fillPct: number; daysOfCover: number | null };
 }

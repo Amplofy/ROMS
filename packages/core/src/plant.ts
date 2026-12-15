@@ -219,3 +219,107 @@ export function plantStockRollup(input: {
     closes: Math.abs(lossM3) < 1e-9,
   };
 }
+
+/** One posted run, reduced to what a forecast needs. */
+export interface ObservedRun {
+  intakeM3: number;
+  hours: number;
+  blendApi: number;
+  blendSulphurPct: number;
+  products: Array<{ productId: string; name: string; volumeM3: number; massKg: number }>;
+}
+
+export interface PlantForecast {
+  rateM3PerDay: number;
+  rateBblPerDay: number;
+  days: number;
+  intakeM3: number;
+  intakeBbl: number;
+  blendApi: number;
+  blendDensityKgM3: number;
+  products: ProductYield[];
+  productVolumePct: number;
+  fuelLossPct: number;
+  fuelLossM3: number;
+  fuelLossMassKg: number;
+  massClosurePct: number;
+  flags: string[];
+}
+
+/**
+ * Project the next `days` from what the plant actually did.
+ *
+ * The slate is the volume-weighted average of the observed runs, so a product that
+ * only appears in one of ten runs carries a tenth of the weight. Returns null when
+ * there is nothing posted: a forecast invented from no data would look like a
+ * measurement.
+ */
+export function forecastPlant(input: {
+  runs: ObservedRun[];
+  days: number;
+  rateM3PerDay?: number;
+}): PlantForecast | null {
+  if (!Number.isFinite(input.days) || input.days <= 0) throw new Error("days must be greater than zero");
+
+  const usable = input.runs.filter((r) => r.intakeM3 > 0 && r.hours > 0);
+  if (usable.length === 0) return null;
+
+  const totalIntake = usable.reduce((sum, r) => sum + r.intakeM3, 0);
+  const totalHours = usable.reduce((sum, r) => sum + r.hours, 0);
+  const observedRate = (totalIntake / totalHours) * 24;
+  const rateM3PerDay = input.rateM3PerDay && input.rateM3PerDay > 0 ? input.rateM3PerDay : observedRate;
+
+  const blendApi = usable.reduce((sum, r) => sum + r.blendApi * r.intakeM3, 0) / totalIntake;
+  const blendSulphurPct = usable.reduce((sum, r) => sum + r.blendSulphurPct * r.intakeM3, 0) / totalIntake;
+
+  const pooled = new Map<string, { name: string; volumeM3: number; massKg: number }>();
+  for (const run of usable) {
+    for (const product of run.products) {
+      const entry = pooled.get(product.productId) ?? { name: product.name, volumeM3: 0, massKg: 0 };
+      entry.volumeM3 += product.volumeM3;
+      entry.massKg += product.massKg;
+      pooled.set(product.productId, entry);
+    }
+  }
+
+  const yields: YieldSpec[] = [...pooled.entries()]
+    .map(([productId, entry]) => ({
+      productId,
+      name: entry.name,
+      volumePct: (entry.volumeM3 / totalIntake) * 100,
+      density15KgM3: entry.volumeM3 > 0 ? entry.massKg / entry.volumeM3 : undefined,
+    }))
+    .sort((a, b) => b.volumePct - a.volumePct);
+
+  const intakeM3 = rateM3PerDay * input.days;
+  const result = computePlantRun({
+    intakeM3,
+    components: [
+      {
+        crudeId: "observed-blend",
+        name: "Observed blend",
+        sharePct: 100,
+        api: blendApi,
+        sulphurPct: blendSulphurPct,
+      },
+    ],
+    yields,
+  });
+
+  return {
+    rateM3PerDay,
+    rateBblPerDay: convertVolume(rateM3PerDay, "m3", "bbl"),
+    days: input.days,
+    intakeM3: result.intakeM3,
+    intakeBbl: result.intakeBbl,
+    blendApi: result.diet.api,
+    blendDensityKgM3: result.diet.density15KgM3,
+    products: result.products,
+    productVolumePct: result.productVolumePct,
+    fuelLossPct: result.fuelLossPct,
+    fuelLossM3: result.fuelLossM3,
+    fuelLossMassKg: result.fuelLossMassKg,
+    massClosurePct: result.massClosurePct,
+    flags: result.flags,
+  };
+}

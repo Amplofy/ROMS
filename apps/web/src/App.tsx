@@ -9,10 +9,19 @@ import Reports from "./pages/Reports";
 import Tankers from "./pages/Tankers";
 import Admin from "./pages/Admin";
 import Production from "./pages/Production";
+import Forecast from "./pages/Forecast";
 import ThemePicker from "./ThemePicker";
 import ErrorBoundary from "./ErrorBoundary";
 
-export type Page = "dashboard" | "dips" | "tanks" | "production" | "reports" | "tankers" | "admin";
+export type Page =
+  | "dashboard"
+  | "dips"
+  | "tanks"
+  | "production"
+  | "forecast"
+  | "reports"
+  | "tankers"
+  | "admin";
 
 const NAV: Array<{ key: Page; label: string; icon: string; group: string; adminOnly?: boolean }> = [
   { key: "dashboard", label: "Control room", icon: "◱", group: "Operations" },
@@ -20,11 +29,12 @@ const NAV: Array<{ key: Page; label: string; icon: string; group: string; adminO
   { key: "tanks", label: "Tank data", icon: "▤", group: "Operations" },
   { key: "production", label: "Production", icon: "⚗", group: "Operations" },
   { key: "tankers", label: "Tankers & gantry", icon: "⛟", group: "Logistics" },
+  { key: "forecast", label: "Forecast", icon: "◈", group: "Analysis" },
   { key: "reports", label: "Reports", icon: "≣", group: "Analysis" },
   { key: "admin", label: "Administration", icon: "⚙", group: "Governance", adminOnly: true },
 ];
 
-const PAGES: Page[] = ["dashboard", "dips", "tanks", "production", "tankers", "reports", "admin"];
+const PAGES: Page[] = ["dashboard", "dips", "tanks", "production", "forecast", "tankers", "reports", "admin"];
 
 function pageFromHash(): Page {
   const key = window.location.hash.replace(/^#\/?/, "");
@@ -134,6 +144,7 @@ export default function App() {
     dips: { title: "Dip register", crumb: "Operations" },
     tanks: { title: "Tank data", crumb: "Operations" },
     production: { title: "Production", crumb: "Operations" },
+    forecast: { title: "Forecast & projections", crumb: "Analysis" },
     reports: { title: "Reports & analysis", crumb: "Analysis" },
     tankers: { title: "Tankers & gantry", crumb: "Logistics" },
     admin: { title: "Administration", crumb: "Governance" },
@@ -215,6 +226,7 @@ export default function App() {
           {page === "dips" && <DipRegister me={me} master={master} refreshMaster={refreshMaster} />}
           {page === "tanks" && <TankData me={me} master={master} refreshMaster={refreshMaster} />}
           {page === "production" && <Production me={me} master={master} />}
+          {page === "forecast" && <Forecast />}
           {page === "reports" && <Reports me={me} master={master} />}
           {page === "tankers" && <Tankers me={me} master={master} />}
           {page === "admin" && (

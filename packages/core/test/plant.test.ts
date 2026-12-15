@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { blendProperties, computePlantRun, plantStockRollup, unitThroughput, validateDiet } from "../src/plant.js";
+import { blendProperties, computePlantRun, forecastPlant, plantStockRollup, unitThroughput, validateDiet } from "../src/plant.js";
 import { density15FromApi } from "../src/hydrocarbon.js";
 
 const brent = { crudeId: "brent", name: "Brent", sharePct: 60, api: 38.2, sulphurPct: 0.37, costPerBbl: 82 };
@@ -138,5 +138,45 @@ describe("plantStockRollup", () => {
     const roll = plantStockRollup({ openingM3: 5_000, intakeM3: 20_000, salesM3: 18_000, closingM3: 6_950 });
     expect(roll.lossM3).toBeCloseTo(50, 9);
     expect(roll.lossPct).toBeCloseTo((50 / 38_000) * 100, 9);
+  });
+});
+
+describe("forecastPlant", () => {
+  const run = (intake: number, hours: number, api: number, hsd: number, fo: number) => ({
+    intakeM3: intake,
+    hours,
+    blendApi: api,
+    blendSulphurPct: 1.2,
+    products: [
+      { productId: "hsd", name: "High Speed Diesel", volumeM3: (intake * hsd) / 100, massKg: ((intake * hsd) / 100) * 845 },
+      { productId: "fo", name: "Furnace Oil", volumeM3: (intake * fo) / 100, massKg: ((intake * fo) / 100) * 920 },
+    ],
+  });
+
+  it("projects the observed rate and slate forward", () => {
+    const forecast = forecastPlant({ runs: [run(4_200, 24, 35, 32, 38)], days: 30 });
+    expect(forecast).not.toBeNull();
+    expect(forecast!.rateM3PerDay).toBeCloseTo(4_200, 6);
+    expect(forecast!.intakeM3).toBeCloseTo(126_000, 6);
+    expect(forecast!.products.find((p) => p.productId === "hsd")!.volume15M3).toBeCloseTo(126_000 * 0.32, 6);
+    expect(forecast!.fuelLossPct).toBeCloseTo(30, 6);
+  });
+
+  it("weights the slate by volume across runs", () => {
+    const forecast = forecastPlant({
+      runs: [run(1_000, 24, 35, 40, 40), run(3_000, 24, 35, 20, 20)],
+      days: 1,
+    });
+    const hsd = forecast!.products.find((p) => p.productId === "hsd")!;
+    expect(hsd.volumePct).toBeCloseTo(((1_000 * 0.4 + 3_000 * 0.2) / 4_000) * 100, 6);
+  });
+
+  it("honours an explicit rate and refuses to invent one from no runs", () => {
+    const forecast = forecastPlant({ runs: [run(4_200, 24, 35, 32, 38)], days: 10, rateM3PerDay: 5_000 });
+    expect(forecast!.rateM3PerDay).toBe(5_000);
+    expect(forecast!.intakeM3).toBeCloseTo(50_000, 6);
+
+    expect(forecastPlant({ runs: [], days: 30 })).toBeNull();
+    expect(forecastPlant({ runs: [run(0, 24, 35, 32, 38)], days: 30 })).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ is logged.
 | Tank data | Calibration versions (litres/mm or strapping), roof displacement, capacity, fill, ullage, dip history |
 | Register | Sorting, filtering by tank/movement/status/date/free text, CSV export, drill-down to the document |
 | Production | Daily plant runs: crude diet in, product slate out, mass-weighted blend properties, fuel & loss closure, throughput and period slate roll-up |
+| Forecast | Projects the next N days from posted runs: volume-weighted slate, fuel & loss, blend properties, crude days of cover, and a 30-day against window comparison so drift is visible |
 | Tankers | Fleet, compartments, gantry loads with seal numbers |
 | Reports | Daily register, by-material and by-movement summaries, loss & gain by tank, breach list, stock position, master log |
 | Administration | Plant settings, tanks and calibration, materials, movement types, counterparties, departments, users, roles |
