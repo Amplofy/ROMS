@@ -8,14 +8,16 @@ import TankData from "./pages/TankData";
 import Reports from "./pages/Reports";
 import Tankers from "./pages/Tankers";
 import Admin from "./pages/Admin";
+import Production from "./pages/Production";
 import ErrorBoundary from "./ErrorBoundary";
 
-export type Page = "dashboard" | "dips" | "tanks" | "reports" | "tankers" | "admin";
+export type Page = "dashboard" | "dips" | "tanks" | "production" | "reports" | "tankers" | "admin";
 
 const NAV: Array<{ key: Page; label: string; icon: string; group: string; adminOnly?: boolean }> = [
   { key: "dashboard", label: "Control room", icon: "◱", group: "Operations" },
   { key: "dips", label: "Dip register", icon: "⇅", group: "Operations" },
   { key: "tanks", label: "Tank data", icon: "▤", group: "Operations" },
+  { key: "production", label: "Production", icon: "⚗", group: "Operations" },
   { key: "tankers", label: "Tankers & gantry", icon: "⛟", group: "Logistics" },
   { key: "reports", label: "Reports", icon: "≣", group: "Analysis" },
   { key: "admin", label: "Administration", icon: "⚙", group: "Governance", adminOnly: true },
@@ -106,6 +108,7 @@ export default function App() {
     dashboard: { title: "Control room", crumb: "Operations" },
     dips: { title: "Dip register", crumb: "Operations" },
     tanks: { title: "Tank data", crumb: "Operations" },
+    production: { title: "Production", crumb: "Operations" },
     reports: { title: "Reports & analysis", crumb: "Analysis" },
     tankers: { title: "Tankers & gantry", crumb: "Logistics" },
     admin: { title: "Administration", crumb: "Governance" },
@@ -185,6 +188,7 @@ export default function App() {
           )}
           {page === "dips" && <DipRegister me={me} master={master} refreshMaster={refreshMaster} />}
           {page === "tanks" && <TankData me={me} master={master} refreshMaster={refreshMaster} />}
+          {page === "production" && <Production me={me} master={master} />}
           {page === "reports" && <Reports me={me} master={master} />}
           {page === "tankers" && <Tankers me={me} master={master} />}
           {page === "admin" && (

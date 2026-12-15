@@ -281,6 +281,14 @@ export const api = {
       }>;
     }>("/api/tankers"),
   createLoad: (body: unknown) => request<{ id: string; docNo: string }>("/api/tanker-loads", { method: "POST", body: JSON.stringify(body) }),
+  production: {
+    list: (query: Record<string, string | undefined> = {}) => {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(query)) if (value) params.set(key, value);
+      return request<ProductionFeed>(`/api/production?${params.toString()}`);
+    },
+    create: (body: unknown) => request<ProductionRun>("/api/production", { method: "POST", body: JSON.stringify(body) }),
+  },
   admin: {
     settings: () => request<Record<string, string>>("/api/admin/settings"),
     saveSettings: (body: Record<string, string>) =>
@@ -292,3 +300,46 @@ export const api = {
       request<{ ok: true }>(`/api/admin/${kind}/${id}`, { method: "PUT", body: JSON.stringify(body) }),
   },
 };
+
+export interface PlantRunResult {
+  intakeM3: number;
+  intakeBbl: number;
+  intakeMassKg: number;
+  diet: { api: number; density15KgM3: number; sulphurPct: number; costPerBbl: number | null };
+  products: Array<{ productId: string; name: string; volumePct: number; volume15M3: number; bbl: number; massKg: number }>;
+  productVolumePct: number;
+  fuelLossPct: number;
+  fuelLossM3: number;
+  fuelLossMassKg: number;
+  massClosurePct: number;
+  balanced: boolean;
+  flags: string[];
+}
+
+export interface ProductionRun {
+  id: string;
+  runDate: string;
+  shiftCode: string;
+  hours: number;
+  intakeM3: number;
+  status: string;
+  diet: Array<{ materialId: string; sharePct: number }>;
+  yields: Array<{ materialId: string; volumePct: number }>;
+  result: PlantRunResult;
+  remarks: string | null;
+  createdBy: string | null;
+}
+
+export interface ProductionFeed {
+  rows: ProductionRun[];
+  summary: {
+    runs: number;
+    intakeM3: number;
+    intakeBbl: number;
+    fuelLossM3: number;
+    hours: number;
+    throughputBblPerDay: number;
+    closurePct: number;
+    products: Array<{ productId: string; name: string; volumeM3: number; bbl: number; massKg: number; plannedPct: number }>;
+  };
+}

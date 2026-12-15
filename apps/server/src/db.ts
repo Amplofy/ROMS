@@ -234,6 +234,26 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS audit_time ON audit_log(org_id, at DESC);
 
+CREATE TABLE IF NOT EXISTS plant_runs (
+  id           TEXT PRIMARY KEY,
+  org_id       TEXT NOT NULL REFERENCES orgs(id),
+  plant_id     TEXT NOT NULL REFERENCES plants(id),
+  run_date     TEXT NOT NULL,
+  shift_code   TEXT NOT NULL,
+  hours        REAL NOT NULL DEFAULT 24,
+  intake_m3    REAL NOT NULL,
+  intake_temp_c REAL,
+  status       TEXT NOT NULL CHECK (status IN ('draft','posted')) DEFAULT 'posted',
+  diet_json    TEXT NOT NULL,
+  yields_json  TEXT NOT NULL,
+  result_json  TEXT NOT NULL,
+  remarks      TEXT,
+  created_by   TEXT REFERENCES users(id),
+  created_at   TEXT NOT NULL,
+  UNIQUE (org_id, run_date, shift_code)
+);
+CREATE INDEX IF NOT EXISTS plant_runs_date ON plant_runs(org_id, run_date DESC);
+
 CREATE TABLE IF NOT EXISTS tankers (
   id           TEXT PRIMARY KEY,
   org_id       TEXT NOT NULL REFERENCES orgs(id),
