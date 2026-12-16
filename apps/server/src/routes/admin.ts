@@ -14,7 +14,7 @@ const num = (v: unknown, fallback = 0) => {
 const SETTING_KEYS = new Set([
   "company_name", "company_code", "cost_center_default", "loss_tolerance_pct", "approval_required_above_pct",
   "ref1_label", "ref1_temp_c", "ref2_label", "ref2_temp_c", "ref3_label", "ref3_temp_c",
-  "primary_ref", "shift_codes",
+  "primary_ref", "shift_codes", "transfer_tolerance_pct", "transfer_pairing_required",
 ]);
 
 function registerSettings(app: FastifyInstance): void {

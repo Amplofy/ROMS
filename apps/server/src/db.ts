@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { migrate } from "./migrations.ts";
 
 const DB_PATH = process.env.DB_PATH ?? resolve(import.meta.dirname, "../data/roms.db");
 
@@ -284,6 +285,8 @@ CREATE TABLE IF NOT EXISTS tanker_loads (
 );
 `);
 
+migrate(db);
+
 export type Row = Record<string, unknown>;
 
 export function all<T = Row>(sql: string, ...params: unknown[]): T[] {
@@ -330,3 +333,4 @@ export function putSetting(orgId: string, key: string, value: string): void {
     value,
   );
 }
+

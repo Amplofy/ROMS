@@ -10,11 +10,14 @@ import { randomUUID } from "node:crypto";
 import {
   computeDip,
   densityAtTemp,
+  requiresApproval,
+  transferVariance,
   volumeAtLevel,
   KG_PER_LONG_TON,
   L_PER_BBL,
   type Calibration,
   type ReferenceBase,
+  type TransferCheck,
 } from "@roms/core";
 import { all, one, run, setting, settingNumber, tx, type Row } from "./db.ts";
 import { newId, type Session } from "./auth.ts";
@@ -478,6 +481,17 @@ export function notify(
   }
 }
 
+/** An approval request stops being actionable the moment the document moves on. */
+function clearApprovalRequests(orgId: string, dipId: string): void {
+  run(
+    `UPDATE notifications SET ack_at = ?
+      WHERE org_id = ? AND entity = 'dip' AND entity_id = ? AND kind = 'approval_request' AND ack_at IS NULL`,
+    new Date().toISOString(),
+    orgId,
+    dipId,
+  );
+}
+
 /** Shift in-charge and terminal manager who must see a breach. */
 export function escalationTargets(orgId: string, plantId: string, excludeUserId: string): string[] {
   const rows = all<{ id: string }>(
@@ -489,4 +503,394 @@ export function escalationTargets(orgId: string, plantId: string, excludeUserId:
     plantId,
   );
   return rows.map((r) => r.id);
+}
+
+/* ------------------------------------------------------------------ *
+ * Approval trail and transfer pairing
+ *
+ * A dip is a claim on stock, so two things decide whether it may be
+ * posted: who signed it off, and — for a tank-to-tank movement — whether
+ * the other tank agrees with it.
+ * ------------------------------------------------------------------ */
+
+export interface HttpError extends Error {
+  statusCode: number;
+  detail?: Record<string, unknown>;
+}
+
+export function httpError(statusCode: number, message: string, detail?: Record<string, unknown>): HttpError {
+  return Object.assign(new Error(message), { statusCode, detail });
+}
+
+export interface DipStateRow {
+  id: string;
+  org_id: string;
+  plant_id: string;
+  unit_id: string;
+  movement_type_id: string;
+  business_date: string;
+  shift_code: string;
+  status: string;
+  loss_pct: number;
+  amend_of: string | null;
+  approval_state: string;
+  created_by: string;
+  doc_no: string;
+  booked_l: number;
+  before_oil_mm: number;
+  before_water_mm: number;
+  before_temp_c: number;
+  before_density15: number;
+  after_oil_mm: number;
+  after_water_mm: number;
+  after_temp_c: number;
+  after_density15: number;
+  transfer_peer_id: string | null;
+  transfer_group: string | null;
+}
+
+export interface ApprovalInfo {
+  required: boolean;
+  reason: string | null;
+}
+
+/** The one place that answers "does this document need a supervisor?". */
+export function approvalFor(orgId: string, doc: { loss_pct: number; movement_type_id: string; amend_of: string | null }): ApprovalInfo {
+  const movement = one<{ code: string; requires_approval: number }>(
+    "SELECT code, requires_approval FROM movement_types WHERE id = ? AND org_id = ?",
+    doc.movement_type_id,
+    orgId,
+  );
+  return requiresApproval({
+    movementCode: movement?.code,
+    movementRequiresApproval: movement?.requires_approval === 1,
+    lossPct: doc.loss_pct,
+    thresholdPct: settingNumber(orgId, "approval_required_above_pct", 0.5),
+    amended: Boolean(doc.amend_of),
+  });
+}
+
+function loadDip(orgId: string, id: string): DipStateRow {
+  const row = one<DipStateRow>("SELECT * FROM dips WHERE id = ? AND org_id = ?", id, orgId);
+  if (!row) throw httpError(404, "unknown dip document");
+  return row;
+}
+
+/** Recomputes a document from its stored readings. Draft rows can go stale if a calibration changed. */
+function recompute(orgId: string, row: DipStateRow): { computed: ReturnType<typeof computeFor>; loss: LossResult; tolerance: number } {
+  const unit = loadUnit(orgId, row.unit_id);
+  const { calibration } = loadCalibration(unit.id);
+  const before: Reading = {
+    oilMm: row.before_oil_mm,
+    waterMm: row.before_water_mm,
+    tempC: row.before_temp_c,
+    density15: row.before_density15,
+  };
+  const after: Reading = {
+    oilMm: row.after_oil_mm,
+    waterMm: row.after_water_mm,
+    tempC: row.after_temp_c,
+    density15: row.after_density15,
+  };
+  const computed = computeFor(orgId, unit, calibration, before, after);
+  const tolerance = settingNumber(orgId, "loss_tolerance_pct", 0.5);
+  const loss = evaluateLoss({
+    direction: movementDirection(orgId, row.movement_type_id),
+    netL: computed.netL,
+    netMt: computed.netMt,
+    bookedL: row.booked_l ?? 0,
+    beforeProductL: computed.beforeProductL,
+    tolerancePct: tolerance,
+  });
+  return { computed, loss, tolerance };
+}
+
+function markPosted(session: Session, row: DipStateRow, result: { computed: ReturnType<typeof computeFor>; loss: LossResult; tolerance: number }, imbalanceL: number | null): void {
+  run(
+    `UPDATE dips SET status = 'posted', posted_at = ?, posted_by = ?, locked = 1,
+      net_l = ?, net_mt = ?, net_bbl = ?, net_lt = ?, vcf = ?, loss_l = ?, loss_mt = ?, loss_pct = ?,
+      tolerance_pct = ?, breach = ?, transfer_imbalance_l = ? WHERE id = ?`,
+    new Date().toISOString(),
+    session.userId,
+    result.computed.netL,
+    result.computed.netMt,
+    result.computed.netBbl,
+    result.computed.netLt,
+    result.computed.vcf,
+    result.loss.lossL,
+    result.loss.lossMt,
+    result.loss.lossPct,
+    result.tolerance,
+    result.loss.breach ? 1 : 0,
+    imbalanceL,
+    row.id,
+  );
+}
+
+export interface PostResult {
+  dip: DipStateRow;
+  peer: DipStateRow | null;
+  approval: ApprovalInfo;
+  transfer: TransferCheck | null;
+}
+
+/**
+ * Posts a document, and both halves of a transfer together.
+ *
+ * Order matters: the approval gate runs before anything is written, and a transfer
+ * is only accepted when the receiving tank's dip agrees with the issuing one.
+ */
+export function postDocument(session: Session, dipId: string): PostResult {
+  const row = loadDip(session.orgId, dipId);
+  if (row.status === "posted") throw httpError(409, "document is already posted");
+  if (row.status === "void") throw httpError(409, "a void document cannot be posted");
+
+  const approval = approvalFor(session.orgId, row);
+  if (approval.required && row.approval_state !== "approved") {
+    throw httpError(409, `approval is required before posting: ${approval.reason}`, {
+      approvalRequired: true,
+      reason: approval.reason,
+      approvalState: row.approval_state,
+    });
+  }
+
+  const direction = movementDirection(session.orgId, row.movement_type_id);
+  let peer: DipStateRow | null = null;
+  let transfer: TransferCheck | null = null;
+  let peerResult: ReturnType<typeof recompute> | null = null;
+
+  if (row.transfer_peer_id) {
+    peer = loadDip(session.orgId, row.transfer_peer_id);
+    if (peer.transfer_peer_id !== row.id) {
+      throw httpError(409, "the transfer pair is one-sided; pair both documents again");
+    }
+    if (peer.status !== "draft") {
+      throw httpError(409, `the other side of this transfer is ${peer.status}`);
+    }
+    if (peer.unit_id === row.unit_id) {
+      throw httpError(409, "a transfer needs two different tanks");
+    }
+    peerResult = recompute(session.orgId, peer);
+    const tolerance = settingNumber(session.orgId, "transfer_tolerance_pct", 0.5);
+    transfer = transferVariance(
+      recompute(session.orgId, row).computed.netL,
+      peerResult.computed.netL,
+      tolerance,
+    );
+    if (!transfer.ok) {
+      throw httpError(
+        409,
+        `the two sides do not balance: ${Math.abs(transfer.imbalanceL).toFixed(1)} L apart (${transfer.variancePct.toFixed(3)}% against a ${tolerance}% transfer tolerance)`,
+        { transfer: { ...transfer, tolerancePct: tolerance } },
+      );
+    }
+  } else if (direction === "transfer" && setting(session.orgId, "transfer_pairing_required", "1") === "1") {
+    throw httpError(
+      409,
+      "a tank-to-tank transfer must be paired with the receiving tank's dip before it can post",
+      { needsPairing: true },
+    );
+  }
+
+  const mine = recompute(session.orgId, row);
+  const imbalance = transfer ? transfer.imbalanceL : null;
+
+  tx(() => {
+    markPosted(session, row, mine, imbalance);
+    if (peer && peerResult) markPosted(session, peer, peerResult, imbalance === null ? null : -imbalance);
+  });
+
+  const posted = loadDip(session.orgId, row.id);
+  const postedPeer = peer ? loadDip(session.orgId, peer.id) : null;
+
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.post", "dip", row.id, {
+    docNo: row.doc_no,
+    netL: mine.computed.netL,
+    lossPct: mine.loss.lossPct,
+    breach: mine.loss.breach,
+    transferPeer: postedPeer?.doc_no ?? null,
+    transferImbalanceL: imbalance,
+  });
+  if (postedPeer) {
+    audit(session.orgId, { id: session.userId, name: session.name }, "dip.post", "dip", postedPeer.id, {
+      docNo: postedPeer.doc_no,
+      netL: peerResult?.computed.netL ?? null,
+      transferPeer: row.doc_no,
+      transferImbalanceL: imbalance === null ? null : -imbalance,
+    });
+  }
+
+  for (const [doc, result] of [
+    [posted, mine],
+    [postedPeer, peerResult],
+  ] as const) {
+    if (!doc || !result || !result.loss.breach) continue;
+    notify(session.orgId, escalationTargets(session.orgId, doc.plant_id, session.userId), {
+      kind: "loss_breach",
+      severity: "critical",
+      title: `Loss beyond tolerance on ${loadUnit(session.orgId, doc.unit_id).code} (${result.loss.lossPct.toFixed(3)}%)`,
+      body: `Document ${doc.doc_no} on shift ${doc.shift_code} posted a variance of ${result.loss.lossPct.toFixed(3)}% against a ${result.tolerance}% tolerance. Review and approve.`,
+      entity: "dip",
+      entityId: doc.id,
+    });
+  }
+
+  return { dip: posted, peer: postedPeer, approval, transfer };
+}
+
+export function submitDocument(session: Session, dipId: string): DipStateRow {
+  const row = loadDip(session.orgId, dipId);
+  if (row.status !== "draft") throw httpError(409, `a ${row.status} document cannot be submitted`);
+  if (row.approval_state === "approved") throw httpError(409, "this document is already approved; post it");
+  if (row.approval_state === "submitted") throw httpError(409, "this document is already waiting for approval");
+
+  const approval = approvalFor(session.orgId, row);
+  run(
+    "UPDATE dips SET approval_state = 'submitted', submitted_at = ?, submitted_by = ?, approval_note = NULL WHERE id = ?",
+    new Date().toISOString(),
+    session.userId,
+    row.id,
+  );
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.submit", "dip", row.id, {
+    docNo: row.doc_no,
+    reason: approval.reason,
+  });
+  notify(session.orgId, escalationTargets(session.orgId, row.plant_id, session.userId), {
+    kind: "approval_request",
+    severity: approval.required ? "warning" : "info",
+    title: `Approval needed for ${row.doc_no}`,
+    body: `${session.name} submitted ${row.doc_no} for sign-off. ${approval.reason ?? "No blocking rule — submitted for a second pair of eyes."}`,
+    entity: "dip",
+    entityId: row.id,
+  });
+  return loadDip(session.orgId, row.id);
+}
+
+export function approveDocument(session: Session, dipId: string): DipStateRow {
+  const row = loadDip(session.orgId, dipId);
+  if (row.status !== "draft") throw httpError(409, `a ${row.status} document cannot be approved`);
+  if (row.approval_state !== "submitted") {
+    throw httpError(409, "only a submitted document can be approved");
+  }
+  const selfApproved = row.created_by === session.userId;
+  const senior = session.role === "admin" || session.role === "owner";
+  if (selfApproved && !senior) {
+    throw httpError(403, "you cannot approve your own document; a second supervisor must sign it off");
+  }
+  run(
+    "UPDATE dips SET approval_state = 'approved', approved_at = ?, approved_by = ?, supervisor_id = ?, approval_note = NULL WHERE id = ?",
+    new Date().toISOString(),
+    session.userId,
+    session.userId,
+    row.id,
+  );
+  clearApprovalRequests(session.orgId, row.id);
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.approve", "dip", row.id, {
+    docNo: row.doc_no,
+    selfApproved,
+  });
+  const creator = one<{ id: string }>("SELECT id FROM users WHERE id = ?", row.created_by);
+  if (creator && creator.id !== session.userId) {
+    notify(session.orgId, [creator.id], {
+      kind: "approval_granted",
+      severity: "info",
+      title: `${row.doc_no} approved`,
+      body: `${session.name} approved ${row.doc_no}; it can be posted now.`,
+      entity: "dip",
+      entityId: row.id,
+    });
+  }
+  return loadDip(session.orgId, row.id);
+}
+
+export function rejectDocument(session: Session, dipId: string, reason: string): DipStateRow {
+  const row = loadDip(session.orgId, dipId);
+  if (row.status !== "draft") throw httpError(409, `a ${row.status} document cannot be rejected`);
+  if (row.approval_state !== "submitted") throw httpError(409, "only a submitted document can be rejected");
+  if (!reason.trim()) throw httpError(400, "a rejection reason is required");
+
+  run(
+    "UPDATE dips SET approval_state = 'draft', approval_note = ?, submitted_at = NULL, submitted_by = NULL WHERE id = ?",
+    reason.trim(),
+    row.id,
+  );
+  clearApprovalRequests(session.orgId, row.id);
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.reject", "dip", row.id, {
+    docNo: row.doc_no,
+    reason: reason.trim(),
+  });
+  const creator = one<{ id: string }>("SELECT id FROM users WHERE id = ?", row.created_by);
+  if (creator) {
+    notify(session.orgId, [creator.id], {
+      kind: "approval_rejected",
+      severity: "warning",
+      title: `${row.doc_no} sent back`,
+      body: `${session.name} rejected ${row.doc_no}: ${reason.trim()}`,
+      entity: "dip",
+      entityId: row.id,
+    });
+  }
+  return loadDip(session.orgId, row.id);
+}
+
+/** Links the two halves of a tank-to-tank transfer. Both must be drafts on different tanks. */
+export function pairTransfer(session: Session, dipId: string, peerId: string): { dip: DipStateRow; peer: DipStateRow } {
+  if (dipId === peerId) throw httpError(400, "a document cannot be paired with itself");
+  const dip = loadDip(session.orgId, dipId);
+  const peer = loadDip(session.orgId, peerId);
+
+  for (const doc of [dip, peer]) {
+    if (doc.status !== "draft") throw httpError(409, `${doc.doc_no} is ${doc.status}; only drafts can be paired`);
+    if (movementDirection(session.orgId, doc.movement_type_id) !== "transfer") {
+      throw httpError(400, `${doc.doc_no} is not a tank-to-tank transfer`);
+    }
+  }
+  if (dip.unit_id === peer.unit_id) throw httpError(400, "the two halves must sit on different tanks");
+  const dipDate = dip.business_date;
+  const peerDate = peer.business_date;
+  if (dipDate !== peerDate) {
+    throw httpError(400, `the two halves must share a business date (${dipDate} against ${peerDate})`);
+  }
+  if (dip.transfer_peer_id && dip.transfer_peer_id !== peer.id) {
+    throw httpError(409, `${dip.doc_no} is already paired with another document`);
+  }
+  if (peer.transfer_peer_id && peer.transfer_peer_id !== dip.id) {
+    throw httpError(409, `${peer.doc_no} is already paired with another document`);
+  }
+
+  const group = dip.transfer_group ?? peer.transfer_group ?? randomUUID();
+
+  tx(() => {
+    run("UPDATE dips SET transfer_group = ?, transfer_peer_id = ? WHERE id = ?", group, peer.id, dip.id);
+    run("UPDATE dips SET transfer_group = ?, transfer_peer_id = ? WHERE id = ?", group, dip.id, peer.id);
+  });
+
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.pair", "dip", dip.id, {
+    docNo: dip.doc_no,
+    peer: peer.doc_no,
+    group,
+  });
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.pair", "dip", peer.id, {
+    docNo: peer.doc_no,
+    peer: dip.doc_no,
+    group,
+  });
+  return { dip: loadDip(session.orgId, dip.id), peer: loadDip(session.orgId, peer.id) };
+}
+
+export function unpairTransfer(session: Session, dipId: string): DipStateRow {
+  const dip = loadDip(session.orgId, dipId);
+  if (dip.status !== "draft") throw httpError(409, "only a draft can be unpaired");
+  const peerId = dip.transfer_peer_id;
+  if (!peerId) return dip;
+
+  tx(() => {
+    run("UPDATE dips SET transfer_group = NULL, transfer_peer_id = NULL WHERE id = ?", dip.id);
+    run("UPDATE dips SET transfer_group = NULL, transfer_peer_id = NULL WHERE id = ?", peerId);
+  });
+  audit(session.orgId, { id: session.userId, name: session.name }, "dip.unpair", "dip", dip.id, {
+    docNo: dip.doc_no,
+    peerId,
+  });
+  return loadDip(session.orgId, dip.id);
 }

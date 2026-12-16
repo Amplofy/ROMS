@@ -17,6 +17,14 @@
     "./plant": {
       "types": "./dist/plant.d.ts",
       "default": "./dist/plant.js"
+    },
+    "./clock": {
+      "types": "./dist/clock.d.ts",
+      "default": "./dist/clock.js"
+    },
+    "./approval": {
+      "types": "./dist/approval.d.ts",
+      "default": "./dist/approval.js"
     }
   },
   "scripts": {

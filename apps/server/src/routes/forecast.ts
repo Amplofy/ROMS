@@ -8,6 +8,8 @@ import type { FastifyInstance } from "fastify";
 import { forecastPlant, type ObservedRun, type PlantRunResult } from "@roms/core/plant";
 import { all, one } from "../db.ts";
 import { requireSession } from "../auth.ts";
+import { orgToday } from "../clock.ts";
+import { shiftDays } from "@roms/core";
 
 interface RunRow {
   run_date: string;
@@ -50,16 +52,17 @@ export async function registerForecast(app: FastifyInstance) {
       const rate = Number(req.query.rateM3);
       const rateM3PerDay = Number.isFinite(rate) && rate > 0 ? rate : undefined;
 
+      const today = orgToday(session.orgId);
       const rows = all<RunRow>(
         `SELECT run_date, intake_m3, hours, result_json FROM plant_runs
-          WHERE org_id = ? AND status = 'posted' AND run_date >= date('now', ?)
+          WHERE org_id = ? AND status = 'posted' AND run_date >= ?
           ORDER BY run_date DESC`,
         session.orgId,
-        `-${windowDays} days`,
+        shiftDays(today, -windowDays),
       );
 
       const windowRuns = rows.map(toObserved);
-      const recentCutoff = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+      const recentCutoff = shiftDays(today, -30);
       const recentRuns = rows.filter((row) => row.run_date >= recentCutoff).map(toObserved);
 
       const observed = forecastPlant({ runs: windowRuns, days: 1 });

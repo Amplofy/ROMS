@@ -39,10 +39,26 @@ npm start          # http://localhost:12000, seeds on first run
 - Long `INSERT` statements: build the placeholder list from the column count instead of counting
   `?` by hand — a mismatch fails only at runtime with `N values for M columns`. This bit both
   `seed.ts` and `insertDip`.
-- `dips` has 51 columns; `insertDip` and the history seeder must stay in sync with it.
+- `dips` has 63 columns; `insertDip` and the history seeder must stay in sync with it.
+  `apps/server/src/migrations.ts` adds the columns that arrived after the first release
+  (`approval_state`, `transfer_*`) to existing databases, so a column added to `db.ts` also needs
+  an entry there or old data directories break at boot.
 - Loss rules live in `evaluateLoss` (`apps/server/src/dips.ts`). Variance is zero unless the
   movement direction is `loss`/`gain`/`adjustment` or a booked quantity is present. Change it in
   one place, not per route.
+- Approval and transfer rules live in `packages/core/src/approval.ts` and are applied by
+  `apps/server/src/dips.ts`. A document needs approval when the movement type is flagged
+  `requires_approval`, when the loss variance breaches tolerance, or when it amends a posted
+  document; the reason string is what the operator reads, so keep it a sentence. State moves
+  `draft → submitted → approved → posted` (or back to `draft` on reject) and posting is refused
+  until it is approved — the rule is enforced in `postDocument`, not in the route.
+- A tank-to-tank transfer is two dips, one per tank. They carry a shared `transfer_group` and
+  point at each other through `transfer_peer_id`; neither half posts alone (409 `needsPairing`)
+  and the pair is refused if the volumes differ by more than `transfer_tolerance_pct` (409 with
+  the imbalance in the body). Voiding one half is refused — void both with `withPeer: true`.
+- Business dates are plant-local. Use `todayIn`/`plantDate` from `@roms/core/clock` (never
+  `toISOString().slice(0, 10)`), and set the zone in the web app from `me.clock.timezone` at
+  session load so the default date on a form matches the shift the operator is on.
 - Grade allocation lives in `allocateLines` (server) and `rebalance` (`apps/web/src/pages/DipEntry.tsx`).
   Keep the two in step: the UI must show the same split the server will store.
 - Seeded history must reference real user ids (`created_by`/`posted_by` are foreign keys).

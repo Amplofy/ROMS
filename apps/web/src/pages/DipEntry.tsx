@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type Dip, type Master, type Me } from "../api";
+import { ApiError, api, type Dip, type Master, type Me } from "../api";
 import { Badge, Banner, Drawer, Field, Readout, Tabs, n, signed, toast, todayISO } from "../ui";
 
 interface SplitRow {
@@ -63,6 +63,7 @@ interface Preview {
   lossPct: number;
   breach: boolean;
   basis: string;
+  approval: { required: boolean; reason: string | null };
 }
 
 const readNumber = (value: string, fallback = NaN) => {
@@ -300,10 +301,37 @@ export default function DipEntry({
       } else {
         const created = await api.createDip({ ...payload, post });
         id = created.dip.id;
+        if (post && created.approval?.required) {
+          toast(`Sent for approval — ${created.approval.reason}`, "info");
+          await onSaved();
+          return;
+        }
       }
       if (post && id && (!existing || existing.status === "draft")) {
-        const posted = await api.postDip(id);
-        if (posted.dip.breach) {
+        let posted;
+        try {
+          posted = await api.postDip(id);
+        } catch (error) {
+          const detail = error instanceof ApiError ? error.body : {};
+          if (detail.approvalRequired) {
+            await api.submitDip(id).catch(() => undefined);
+            toast(`Sent for approval — ${String(detail.reason ?? "")}`, "info");
+            await onSaved();
+            return;
+          }
+          if (detail.needsPairing) {
+            toast("This transfer needs its receiving tank's dip paired before it can post.", "bad");
+            await onSaved();
+            return;
+          }
+          throw error;
+        }
+        if (posted.transfer) {
+          toast(
+            `Posted ${posted.dip.docNo} and ${posted.peer?.docNo ?? "the pair"} — ${n(Math.abs(posted.transfer.imbalanceL), 1)} L apart.`,
+            "ok",
+          );
+        } else if (posted.dip.breach) {
           toast(`Posted — loss ${n(posted.dip.loss.pct, 3)}% exceeds tolerance, escalated for approval.`, "bad");
         } else {
           toast(`Posted ${posted.dip.docNo}`, "ok");
@@ -361,7 +389,7 @@ export default function DipEntry({
                 Save draft
               </button>
               <button className="btn primary sm" onClick={() => void save(true)} disabled={busy}>
-                {busy ? "Posting…" : "Post"}
+                {busy ? "Saving…" : preview?.approval?.required ? "Submit for approval" : "Post"}
               </button>
             </>
           )}
@@ -388,6 +416,27 @@ export default function DipEntry({
               ))}
             </ul>
           </div>
+        </Banner>
+      )}
+
+      {existing?.status === "draft" && existing.approval.state === "submitted" && (
+        <Banner tone="warn">
+          Waiting for approval{existing.approval.submittedBy ? ` — submitted by ${existing.approval.submittedBy}` : ""}. A
+          supervisor has to sign this off before it can post.
+        </Banner>
+      )}
+      {existing?.status === "draft" && existing.approval.state === "approved" && (
+        <Banner tone="ok">
+          Approved{existing.approval.approvedBy ? ` by ${existing.approval.approvedBy}` : ""} — it can be posted now.
+        </Banner>
+      )}
+      {existing?.approval.note && existing.status === "draft" && (
+        <Banner tone="bad">Sent back for correction: {existing.approval.note}</Banner>
+      )}
+      {existing?.transfer.peerDocNo && (
+        <Banner tone="ok">
+          Paired with {existing.transfer.peerDocNo} — both halves post together, and the pair must balance inside the
+          transfer tolerance.
         </Banner>
       )}
 
@@ -731,7 +780,16 @@ export default function DipEntry({
                   value: preview?.breach ? <Badge tone="bad">escalate</Badge> : <Badge tone="ok">within tolerance</Badge>,
                 },
                 { label: "Basis", value: preview?.basis === "booked" ? "booked quantity" : preview?.basis === "inventory" ? "opening stock" : "not applicable" },
-                { label: "Approval", value: preview?.breach ? "shift in-charge + terminal manager" : "—" },
+                {
+                  label: "Approval",
+                  value: preview?.approval?.required ? (
+                    <span className="tiny">{preview.approval.reason}</span>
+                  ) : preview?.breach ? (
+                    "shift in-charge + terminal manager"
+                  ) : (
+                    "not required"
+                  ),
+                },
               ]}
             />
           </div>

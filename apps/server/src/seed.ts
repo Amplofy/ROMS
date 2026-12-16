@@ -52,14 +52,14 @@ const MATERIALS = [
 ];
 
 const MOVEMENT_TYPES = [
-  { code: "Z01", text: "Receipt from vendor", sub: "GR", direction: "receipt" },
-  { code: "Z02", text: "Issue to process", sub: "GI", direction: "issue" },
-  { code: "Z03", text: "Tank to tank transfer", sub: "TR", direction: "transfer" },
-  { code: "Z04", text: "Blending", sub: "BL", direction: "adjustment" },
-  { code: "Z05", text: "Product conversion", sub: "CV", direction: "adjustment" },
-  { code: "Z06", text: "Custody transfer out", sub: "CT", direction: "issue" },
-  { code: "Z55", text: "In house loss", sub: "GLG", direction: "loss" },
-  { code: "Z56", text: "In house gain", sub: "GLG", direction: "gain" },
+  { code: "Z01", text: "Receipt from vendor", sub: "GR", direction: "receipt", approval: false },
+  { code: "Z02", text: "Issue to process", sub: "GI", direction: "issue", approval: false },
+  { code: "Z03", text: "Tank to tank transfer", sub: "TR", direction: "transfer", approval: false },
+  { code: "Z04", text: "Blending", sub: "BL", direction: "adjustment", approval: true },
+  { code: "Z05", text: "Product conversion", sub: "CV", direction: "adjustment", approval: true },
+  { code: "Z06", text: "Custody transfer out", sub: "CT", direction: "issue", approval: false },
+  { code: "Z55", text: "In house loss", sub: "GLG", direction: "loss", approval: true },
+  { code: "Z56", text: "In house gain", sub: "GLG", direction: "gain", approval: true },
 ];
 
 const COUNTERPARTIES = [
@@ -105,6 +105,8 @@ function seedOrg(org: OrgSeed): void {
     primary_ref: "v60",
     shift_codes: "A,B,C,G",
     approval_required_above_pct: "0.5",
+    transfer_tolerance_pct: "0.5",
+    transfer_pairing_required: "1",
   };
   for (const [key, value] of Object.entries(defaults)) putSetting(org.id, key, value);
 
@@ -134,7 +136,7 @@ function seedOrg(org: OrgSeed): void {
       `INSERT INTO movement_types (id, org_id, code, text, sub_type, direction, affects_stock, requires_approval, active)
        VALUES (?,?,?,?,?,?,1,?,1)`,
       id, org.id, m.code, m.text, m.sub, m.direction,
-      m.direction === "loss" || m.direction === "gain" ? 1 : 0,
+      m.approval ? 1 : 0,
     );
   }
 

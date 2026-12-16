@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { todayIn } from "@roms/core/clock";
 
 /* ---------- formatting ---------- */
 
@@ -34,8 +35,15 @@ export function dateTime(iso: string | null): string {
   return d.toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
+let plantTimezone = "Asia/Karachi";
+
+/** The plant's clock decides what "today" means; the server says which zone it is. */
+export function setPlantTimezone(timeZone: string | undefined): void {
+  if (timeZone) plantTimezone = timeZone;
+}
+
 export function todayISO(): string {
-  return new Date().toISOString().slice(0, 10);
+  return todayIn(plantTimezone);
 }
 
 /* ---------- toasts ---------- */

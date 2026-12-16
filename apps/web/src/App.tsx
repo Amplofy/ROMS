@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError, type Master, type Me } from "./api";
-import { ToastHost, toast } from "./ui";
+import { ToastHost, setPlantTimezone, toast } from "./ui";
 import Login from "./pages/Login";
 import Dashboard from "./pages/Dashboard";
 import DipRegister from "./pages/DipRegister";
@@ -69,6 +69,7 @@ export default function App() {
     try {
       const session = await api.me();
       const masterData = await api.master();
+      setPlantTimezone(session.clock?.timezone);
       setMe(session);
       setMaster(masterData);
       setBootError(null);

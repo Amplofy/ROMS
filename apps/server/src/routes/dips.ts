@@ -1,18 +1,23 @@
 import type { FastifyInstance } from "fastify";
-import { all, one, run, settingNumber } from "../db.ts";
+import { all, one, run, settingNumber, tx } from "../db.ts";
 import { requireRole, requireSession } from "../auth.ts";
 import {
+  approvalFor,
+  approveDocument,
   audit,
   computeFor,
-  escalationTargets,
   evaluateLoss,
   movementDirection,
   insertDip,
   lastPostedDip,
   loadCalibration,
   loadUnit,
-  notify,
+  pairTransfer,
+  postDocument,
+  rejectDocument,
   replaceLines,
+  submitDocument,
+  unpairTransfer,
   validateInput,
   type DipInput,
   type Reading,
@@ -74,6 +79,11 @@ function parseInput(body: Record<string, unknown>): DipInput {
       note: l.note ? String(l.note) : null,
     })),
   };
+}
+
+/** The same rule the post route applies, asked before anything is saved. */
+function requiresApprovalPreview(orgId: string, input: DipInput, lossPct: number) {
+  return approvalFor(orgId, { loss_pct: lossPct, movement_type_id: input.movementTypeId, amend_of: null });
 }
 
 function registerList(app: FastifyInstance): void {
@@ -233,7 +243,12 @@ function registerDetail(app: FastifyInstance): void {
       beforeProductL: computed.beforeProductL,
       tolerancePct: tolerance,
     });
-    return { computed, tolerancePct: tolerance, ...loss };
+    return {
+      computed,
+      tolerancePct: tolerance,
+      ...loss,
+      approval: requiresApprovalPreview(session.orgId, input, loss.lossPct),
+    };
   });
 
   app.post("/api/dips", async (req, reply) => {
@@ -242,27 +257,30 @@ function registerDetail(app: FastifyInstance): void {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const input = parseInput(body);
     validateInput(session.orgId, input);
-    const post = Boolean(body.post);
-    const id = insertDip(session, input, { status: post ? "posted" : "draft" });
-    const row = one<DipRow>("SELECT * FROM dips WHERE id = ?", id)!;
-    const doc = dipDocument(row);
-    audit(session.orgId, { id: session.userId, name: session.name }, post ? "dip.post" : "dip.create", "dip", id, {
-      docNo: row.doc_no,
-      unit: doc.unit?.code,
-      netL: row.net_l,
-      breach: row.breach === 1,
+
+    // Created as a draft either way: posting is a separate, gated step.
+    const id = insertDip(session, input, { status: "draft" });
+    const created = one<DipRow>("SELECT * FROM dips WHERE id = ?", id)!;
+    audit(session.orgId, { id: session.userId, name: session.name }, "dip.create", "dip", id, {
+      docNo: created.doc_no,
+      unit: dipDocument(created).unit?.code,
+      netL: created.net_l,
+      breach: created.breach === 1,
     });
-    if (post && row.breach === 1) {
-      notify(session.orgId, escalationTargets(session.orgId, row.plant_id, session.userId), {
-        kind: "loss_breach",
-        severity: "critical",
-        title: `Loss beyond tolerance on ${doc.unit?.code} (${row.loss_pct.toFixed(3)}%)`,
-        body: `Document ${row.doc_no} on ${row.business_date} shift ${row.shift_code} posted a variance of ${row.loss_pct.toFixed(3)}% against a ${row.tolerance_pct}% tolerance. Review and approve.`,
-        entity: "dip",
-        entityId: id,
-      });
+
+    if (!Boolean(body.post)) return reply.code(201).send({ dip: dipDocument(created) });
+
+    const approval = approvalFor(session.orgId, created);
+    if (approval.required) {
+      // Asked to post, but the document needs a signature: send it to the approver.
+      submitDocument(session, id);
+      const waiting = one<DipRow>("SELECT * FROM dips WHERE id = ?", id)!;
+      return reply.code(201).send({ dip: dipDocument(waiting), approval });
     }
-    return reply.code(201).send({ dip: doc });
+
+    const result = postDocument(session, id);
+    const posted = one<DipRow>("SELECT * FROM dips WHERE id = ?", id)!;
+    return reply.code(201).send({ dip: dipDocument(posted), approval, transfer: result.transfer });
   });
 }
 
@@ -321,6 +339,14 @@ function registerWriteback(app: FastifyInstance): void {
       existing.id,
     );
     replaceLines(existing.id, input.after.density15, input.after.tempC, input.lines);
+    if (existing.status === "draft") {
+      // An approved draft that changes is no longer approved.
+      run(
+        `UPDATE dips SET approval_state = 'draft', approval_note = NULL, submitted_at = NULL,
+           submitted_by = NULL, approved_at = NULL, approved_by = NULL WHERE id = ?`,
+        existing.id,
+      );
+    }
     audit(
       session.orgId,
       { id: session.userId, name: session.name },
@@ -338,81 +364,96 @@ function registerActions(app: FastifyInstance): void {
   app.post<{ Params: { id: string } }>("/api/dips/:id/post", async (req, reply) => {
     const session = requireRole(req, reply, "operator");
     if (!session) return;
-    const row = one<DipRow>("SELECT * FROM dips WHERE id = ? AND org_id = ?", req.params.id, session.orgId);
-    if (!row) return reply.code(404).send({ error: "unknown dip document" });
-    if (row.status !== "draft") return reply.code(409).send({ error: `document is already ${row.status}` });
-
-    const unit = loadUnit(session.orgId, row.unit_id);
-    const { calibration } = loadCalibration(unit.id);
-    const before: Reading = {
-      oilMm: row.before_oil_mm,
-      waterMm: row.before_water_mm,
-      tempC: row.before_temp_c,
-      density15: row.before_density15,
+    const result = postDocument(session, req.params.id);
+    const posted = one<DipRow>("SELECT * FROM dips WHERE id = ?", req.params.id)!;
+    const peer = result.peer ? one<DipRow>("SELECT * FROM dips WHERE id = ?", result.peer.id) : null;
+    return {
+      dip: dipDocument(posted),
+      peer: peer ? dipDocument(peer) : null,
+      transfer: result.transfer,
     };
-    const after: Reading = {
-      oilMm: row.after_oil_mm,
-      waterMm: row.after_water_mm,
-      tempC: row.after_temp_c,
-      density15: row.after_density15,
-    };
-    const computed = computeFor(session.orgId, unit, calibration, before, after);
-    const tolerance = settingNumber(session.orgId, "loss_tolerance_pct", 0.5);
-    const loss = evaluateLoss({
-      direction: movementDirection(session.orgId, row.movement_type_id),
-      netL: computed.netL,
-      netMt: computed.netMt,
-      bookedL: row.booked_l,
-      beforeProductL: computed.beforeProductL,
-      tolerancePct: tolerance,
-    });
-    const breach = loss.breach ? 1 : 0;
-
-    run(
-      `UPDATE dips SET status = 'posted', posted_at = ?, posted_by = ?, locked = 1,
-        net_l = ?, net_mt = ?, net_bbl = ?, net_lt = ?, vcf = ?, loss_l = ?, loss_mt = ?, loss_pct = ?,
-        tolerance_pct = ?, breach = ? WHERE id = ?`,
-      new Date().toISOString(), session.userId,
-      computed.netL, computed.netMt, computed.netBbl, computed.netLt, computed.vcf,
-      loss.lossL, loss.lossMt, loss.lossPct, tolerance, breach, row.id,
-    );
-    audit(session.orgId, { id: session.userId, name: session.name }, "dip.post", "dip", row.id, {
-      docNo: row.doc_no,
-      netL: computed.netL,
-      lossPct: loss.lossPct,
-      breach: breach === 1,
-    });
-    if (breach === 1) {
-      notify(session.orgId, escalationTargets(session.orgId, row.plant_id, session.userId), {
-        kind: "loss_breach",
-        severity: "critical",
-        title: `Loss beyond tolerance on ${unit.code} (${loss.lossPct.toFixed(3)}%)`,
-        body: `Document ${row.doc_no} on ${row.business_date} shift ${row.shift_code} posted a variance of ${loss.lossPct.toFixed(3)}% against a ${tolerance}% tolerance. Review and approve.`,
-        entity: "dip",
-        entityId: row.id,
-      });
-    }
-    const updated = one<DipRow>("SELECT * FROM dips WHERE id = ?", row.id)!;
-    return { dip: dipDocument(updated) };
   });
-
   app.post<{ Params: { id: string } }>("/api/dips/:id/void", async (req, reply) => {
     const session = requireRole(req, reply, "admin");
     if (!session) return;
     const row = one<DipRow>("SELECT * FROM dips WHERE id = ? AND org_id = ?", req.params.id, session.orgId);
     if (!row) return reply.code(404).send({ error: "unknown dip document" });
     if (row.status === "void") return reply.code(409).send({ error: "already void" });
-    const reason = String((req.body as { reason?: string })?.reason ?? "").trim();
+    const body = (req.body ?? {}) as { reason?: string; withPeer?: boolean };
+    const reason = String(body.reason ?? "").trim();
     if (!reason) return reply.code(400).send({ error: "a void reason is required" });
-    run(
-      "UPDATE dips SET status = 'void', voided_at = ?, voided_by = ?, void_reason = ? WHERE id = ?",
-      new Date().toISOString(), session.userId, reason, row.id,
-    );
-    audit(session.orgId, { id: session.userId, name: session.name }, "dip.void", "dip", row.id, {
-      docNo: row.doc_no,
-      reason,
+
+    const peer = row.transfer_peer_id
+      ? one<DipRow>("SELECT * FROM dips WHERE id = ? AND org_id = ?", row.transfer_peer_id, session.orgId)
+      : null;
+    if (peer && peer.status === "posted" && !body.withPeer) {
+      return reply.code(409).send({
+        error: `this transfer is posted together with ${peer.doc_no}; void both halves together`,
+        needsPeer: true,
+        peerDocNo: peer.doc_no,
+      });
+    }
+
+    const now = new Date().toISOString();
+    tx(() => {
+      for (const doc of peer ? [row, peer] : [row]) {
+        if (doc.status === "void") continue;
+        run(
+          "UPDATE dips SET status = 'void', voided_at = ?, voided_by = ?, void_reason = ? WHERE id = ?",
+          now, session.userId, reason, doc.id,
+        );
+        audit(session.orgId, { id: session.userId, name: session.name }, "dip.void", "dip", doc.id, {
+          docNo: doc.doc_no,
+          reason,
+          withPeer: Boolean(peer),
+        });
+      }
     });
-    return { ok: true };
+    return { ok: true, voidedPeer: peer?.doc_no ?? null };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/dips/:id/submit", async (req, reply) => {
+    const session = requireRole(req, reply, "operator");
+    if (!session) return;
+    submitDocument(session, req.params.id);
+    const row = one<DipRow>("SELECT * FROM dips WHERE id = ?", req.params.id)!;
+    return { dip: dipDocument(row) };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/dips/:id/approve", async (req, reply) => {
+    const session = requireRole(req, reply, "supervisor");
+    if (!session) return;
+    approveDocument(session, req.params.id);
+    const row = one<DipRow>("SELECT * FROM dips WHERE id = ?", req.params.id)!;
+    return { dip: dipDocument(row) };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/dips/:id/reject", async (req, reply) => {
+    const session = requireRole(req, reply, "supervisor");
+    if (!session) return;
+    const reason = String(((req.body ?? {}) as { reason?: string }).reason ?? "");
+    rejectDocument(session, req.params.id, reason);
+    const row = one<DipRow>("SELECT * FROM dips WHERE id = ?", req.params.id)!;
+    return { dip: dipDocument(row) };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/dips/:id/pair", async (req, reply) => {
+    const session = requireRole(req, reply, "operator");
+    if (!session) return;
+    const peerId = String(((req.body ?? {}) as { peerId?: string }).peerId ?? "");
+    if (!peerId) return reply.code(400).send({ error: "peerId is required" });
+    const result = pairTransfer(session, req.params.id, peerId);
+    const dip = one<DipRow>("SELECT * FROM dips WHERE id = ?", result.dip.id)!;
+    const peer = one<DipRow>("SELECT * FROM dips WHERE id = ?", result.peer.id)!;
+    return { dip: dipDocument(dip), peer: dipDocument(peer) };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/dips/:id/pair", async (req, reply) => {
+    const session = requireRole(req, reply, "operator");
+    if (!session) return;
+    unpairTransfer(session, req.params.id);
+    const row = one<DipRow>("SELECT * FROM dips WHERE id = ?", req.params.id)!;
+    return { dip: dipDocument(row) };
   });
 }
 

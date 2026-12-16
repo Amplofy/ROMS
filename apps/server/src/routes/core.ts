@@ -17,8 +17,9 @@ import {
   type Role,
 } from "../auth.ts";
 import { referencesFor, primaryRef, loadCalibration } from "../dips.ts";
+import { orgTimezone, orgToday } from "../clock.ts";
 import { dipDocument, unitSummary, type DipRow } from "../serialize.ts";
-import { volumeAtLevel } from "@roms/core";
+import { shiftDays, volumeAtLevel } from "@roms/core";
 
 const COOKIE = "roms_session";
 
@@ -83,8 +84,12 @@ export function registerCore(app: FastifyInstance): void {
       org: { code: org?.code ?? "", name: org?.name ?? "", demo: session.demo },
       permissions: permissions(session.role, session.demo),
       plants,
+      clock: { today: orgToday(session.orgId), timezone: orgTimezone(session.orgId) },
       settings: {
         lossTolerancePct: settingNumber(session.orgId, "loss_tolerance_pct", 0.5),
+        approvalThresholdPct: settingNumber(session.orgId, "approval_required_above_pct", 0.5),
+        transferTolerancePct: settingNumber(session.orgId, "transfer_tolerance_pct", 0.5),
+        transferPairingRequired: setting(session.orgId, "transfer_pairing_required", "1") === "1",
         references: referencesFor(session.orgId),
         primaryRef: primaryRef(session.orgId),
         shiftCodes: setting(session.orgId, "shift_codes", "A,B,C").split(","),
@@ -120,6 +125,10 @@ export function registerCore(app: FastifyInstance): void {
       primaryRef: primaryRef(session.orgId),
       shiftCodes: setting(session.orgId, "shift_codes", "A,B,C").split(","),
       lossTolerancePct: settingNumber(session.orgId, "loss_tolerance_pct", 0.5),
+      approvalThresholdPct: settingNumber(session.orgId, "approval_required_above_pct", 0.5),
+      transferTolerancePct: settingNumber(session.orgId, "transfer_tolerance_pct", 0.5),
+      transferPairingRequired: setting(session.orgId, "transfer_pairing_required", "1") === "1",
+      today: orgToday(session.orgId),
     };
   });
 
@@ -132,8 +141,9 @@ export function registerCore(app: FastifyInstance): void {
     const totals = one<{ net_l: number; net_mt: number; dips: number; breaches: number }>(
       `SELECT COALESCE(SUM(net_l),0) AS net_l, COALESCE(SUM(net_mt),0) AS net_mt,
               COUNT(*) AS dips, COALESCE(SUM(breach),0) AS breaches
-         FROM dips WHERE org_id = ? AND status = 'posted' AND business_date >= date('now','-30 day')`,
+         FROM dips WHERE org_id = ? AND status = 'posted' AND business_date >= ?`,
       session.orgId,
+      shiftDays(orgToday(session.orgId), -30),
     );
     const stockL = tanks.reduce((s, t) => s + (t.latest?.productL ?? 0), 0);
     const stockMt = tanks.reduce((s, t) => s + (t.latest?.stockMt ?? 0), 0);

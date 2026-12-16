@@ -1,4 +1,6 @@
 export * from "./units.js";
+export * from "./clock.js";
+export * from "./approval.js";
 export * from "./hydrocarbon.js";
 export * from "./calibration.js";
 export * from "./dip.js";

@@ -55,6 +55,15 @@ export interface DipRow {
   amend_of: string | null;
   voided_at: string | null;
   void_reason: string | null;
+  approval_state: string;
+  approval_note: string | null;
+  submitted_at: string | null;
+  submitted_by: string | null;
+  approved_at: string | null;
+  approved_by: string | null;
+  transfer_group: string | null;
+  transfer_peer_id: string | null;
+  transfer_imbalance_l: number | null;
 }
 
 export function dipDocument(row: DipRow) {
@@ -145,6 +154,26 @@ export function dipDocument(row: DipRow) {
     tolerancePct: row.tolerance_pct,
     breach: row.breach === 1,
     locked: row.locked === 1,
+    approval: {
+      state: row.approval_state ?? "draft",
+      note: row.approval_note ?? null,
+      submittedAt: row.submitted_at ?? null,
+      submittedBy: row.submitted_by
+        ? one<{ name: string }>("SELECT name FROM users WHERE id = ?", row.submitted_by)?.name ?? null
+        : null,
+      approvedAt: row.approved_at ?? null,
+      approvedBy: row.approved_by
+        ? one<{ name: string }>("SELECT name FROM users WHERE id = ?", row.approved_by)?.name ?? null
+        : null,
+    },
+    transfer: {
+      group: row.transfer_group ?? null,
+      peerId: row.transfer_peer_id ?? null,
+      peerDocNo: row.transfer_peer_id
+        ? one<{ doc_no: string }>("SELECT doc_no FROM dips WHERE id = ?", row.transfer_peer_id)?.doc_no ?? null
+        : null,
+      imbalanceL: row.transfer_imbalance_l ?? null,
+    },
     prevDipId: row.prev_dip_id,
     amendOf: row.amend_of,
     createdAt: row.created_at,

@@ -16,10 +16,13 @@ export async function buildServer() {
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
   await app.register(cookie);
 
-  app.setErrorHandler((error: Error & { statusCode?: number }, _req, reply) => {
+  app.setErrorHandler((error: Error & { statusCode?: number; detail?: Record<string, unknown> }, _req, reply) => {
     const status = error.statusCode ?? 500;
     if (status >= 500) console.error(error);
-    reply.code(status).send({ error: status >= 500 ? "internal error" : error.message });
+    reply.code(status).send({
+      error: status >= 500 ? "internal error" : error.message,
+      ...(status < 500 ? error.detail ?? {} : {}),
+    });
   });
 
   registerCore(app);

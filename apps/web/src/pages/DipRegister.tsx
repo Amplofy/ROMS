@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type Dip, type Master, type Me } from "../api";
+import { ApiError, api, type Dip, type Master, type Me } from "../api";
 import { Badge, Card, Field, dateShort, n, toast } from "../ui";
 import DipEntry from "./DipEntry";
 
@@ -26,14 +26,21 @@ export default function DipRegister({
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("date");
   const [dir, setDir] = useState<"asc" | "desc">("desc");
+  const [openTransfers, setOpenTransfers] = useState<Dip[]>([]);
 
   const load = useCallback(async () => {
     setBusy(true);
     try {
-      const result = await api.dips({ unitId, status, movementTypeId, from, to, q: search, sort, dir, limit: 100 });
+      const [result, drafts] = await Promise.all([
+        api.dips({ unitId, status, movementTypeId, from, to, q: search, sort, dir, limit: 100 }),
+        api.dips({ status: "draft", limit: 200 }),
+      ]);
       setRows(result.rows);
       setTotal(result.total);
       setSummary(result.summary);
+      setOpenTransfers(
+        drafts.rows.filter((d) => d.movementType?.direction === "transfer" && !d.transfer.peerId),
+      );
     } catch (error) {
       toast((error as Error).message, "bad");
     } finally {
@@ -55,6 +62,52 @@ export default function DipRegister({
   };
 
   const arrow = (column: string) => (sort === column ? (dir === "asc" ? " ▲" : " ▼") : "");
+
+  const act = async (dip: Dip, action: "submit" | "approve" | "reject" | "post") => {
+    try {
+      if (action === "submit") {
+        await api.submitDip(dip.id);
+        toast(`${dip.docNo} sent for approval`, "ok");
+      } else if (action === "approve") {
+        await api.approveDip(dip.id);
+        toast(`${dip.docNo} approved — it can be posted`, "ok");
+      } else if (action === "reject") {
+        const reason = window.prompt(`Why is ${dip.docNo} being sent back?`);
+        if (!reason) return;
+        await api.rejectDip(dip.id, reason);
+        toast(`${dip.docNo} sent back to the operator`, "ok");
+      } else {
+        const posted = await api.postDip(dip.id);
+        if (posted.transfer) {
+          toast(`Posted ${posted.dip.docNo} with ${posted.peer?.docNo ?? "its pair"}`, "ok");
+        } else {
+          toast(`Posted ${posted.dip.docNo}`, "ok");
+        }
+      }
+      await load();
+      await refreshMaster();
+    } catch (error) {
+      const detail = error instanceof ApiError ? error.body : {};
+      if (detail.approvalRequired) toast(`Needs approval — ${String(detail.reason ?? "")}`, "bad");
+      else if (detail.needsPairing) toast("Pair this transfer with its receiving tank's dip first", "bad");
+      else toast((error as Error).message, "bad");
+    }
+  };
+
+  const pair = async (dip: Dip, peerId: string) => {
+    try {
+      const result = await api.pairDip(dip.id, peerId);
+      toast(`Paired ${result.dip.docNo} with ${result.peer.docNo}`, "ok");
+      await load();
+    } catch (error) {
+      toast((error as Error).message, "bad");
+    }
+  };
+
+  const canSubmit = (dip: Dip) => dip.status === "draft" && dip.approval.state === "draft" && me.permissions.write;
+  const canApprove = (dip: Dip) => dip.status === "draft" && dip.approval.state === "submitted" && me.permissions.approve;
+  const canPost = (dip: Dip) =>
+    dip.status === "draft" && (dip.approval.state === "approved" || dip.approval.state === "draft") && me.permissions.post;
 
   return (
     <>
@@ -159,6 +212,7 @@ export default function DipRegister({
                   Loss %{arrow("loss")}
                 </th>
                 <th>Status</th>
+                <th />
               </tr>
             </thead>
             <tbody>
@@ -184,16 +238,48 @@ export default function DipRegister({
                     {dip.status === "posted" ? (
                       <Badge tone={dip.breach ? "bad" : "ok"}>{dip.breach ? "breach" : "posted"}</Badge>
                     ) : dip.status === "draft" ? (
-                      <Badge tone="warn">draft</Badge>
+                      dip.approval.state === "submitted" ? (
+                        <Badge tone="warn">awaiting approval</Badge>
+                      ) : dip.approval.state === "approved" ? (
+                        <Badge tone="ok">approved</Badge>
+                      ) : (
+                        <Badge tone="warn">draft</Badge>
+                      )
                     ) : (
                       <Badge>void</Badge>
                     )}
+                    {dip.transfer.peerDocNo && <div className="tiny faint">⇄ {dip.transfer.peerDocNo}</div>}
+                    {dip.approval.note && <div className="tiny neg">{dip.approval.note}</div>}
+                  </td>
+                  <td onClick={(event) => event.stopPropagation()}>
+                    <div className="row" style={{ gap: 6 }}>
+                      {canSubmit(dip) && (
+                        <button className="btn sm" onClick={() => void act(dip, "submit")}>
+                          Submit
+                        </button>
+                      )}
+                      {canApprove(dip) && (
+                        <>
+                          <button className="btn sm" onClick={() => void act(dip, "approve")}>
+                            Approve
+                          </button>
+                          <button className="btn sm" onClick={() => void act(dip, "reject")}>
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {canPost(dip) && (
+                        <button className="btn primary sm" onClick={() => void act(dip, "post")}>
+                          Post
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
               {!rows.length && (
                 <tr>
-                  <td colSpan={11} className="empty">
+                  <td colSpan={12} className="empty">
                     {busy ? "Loading…" : "No documents match these filters."}
                   </td>
                 </tr>
@@ -202,6 +288,51 @@ export default function DipRegister({
           </table>
         </div>
       </Card>
+
+      {openTransfers.length > 0 && (
+        <Card
+          title={`Transfer pairs · ${openTransfers.length} waiting`}
+          actions={<span className="tiny faint">both halves post together</span>}
+        >
+          <p className="tiny faint" style={{ marginTop: 0 }}>
+            A tank-to-tank transfer is recorded on both tanks. Link the two drafts here: they post as one movement, and
+            only if the volumes agree inside the transfer tolerance.
+          </p>
+          <div style={{ display: "grid", gap: 10 }}>
+            {openTransfers.map((dip) => {
+              const peers = openTransfers.filter(
+                (other) =>
+                  other.id !== dip.id &&
+                  other.unit?.id !== dip.unit?.id &&
+                  other.businessDate === dip.businessDate,
+              );
+              return (
+                <div key={dip.id} className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <span className="mono">{dip.docNo}</span>
+                  <span className="dim">{dip.unit?.code}</span>
+                  <span className="tiny faint">{dateShort(dip.businessDate)}</span>
+                  <span className={`num ${dip.net.volumeL < 0 ? "neg" : "pos"}`}>{n(dip.net.volumeL, 1)} L</span>
+                  <span className="tiny faint">⇄</span>
+                  {peers.length === 0 ? (
+                    <span className="tiny faint">no draft on another tank for this date</span>
+                  ) : (
+                    peers.map((peer) => (
+                      <button
+                        key={peer.id}
+                        className="btn sm"
+                        disabled={!me.permissions.write}
+                        onClick={() => void pair(dip, peer.id)}
+                      >
+                        Pair with {peer.docNo} · {peer.unit?.code} · {n(peer.net.volumeL, 1)} L
+                      </button>
+                    ))
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {editing && (
         <DipEntry

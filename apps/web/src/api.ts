@@ -3,8 +3,12 @@ export interface Me {
   org: { code: string; name: string; demo: boolean };
   permissions: { write: boolean; post: boolean; approve: boolean; admin: boolean; amend: boolean };
   plants: Array<{ id: string; code: string; name: string; location: string | null }>;
+  clock: { today: string; timezone: string };
   settings: {
     lossTolerancePct: number;
+    approvalThresholdPct: number;
+    transferTolerancePct: number;
+    transferPairingRequired: boolean;
     references: Array<{ key: string; label: string; tempC: number }>;
     primaryRef: string;
     shiftCodes: string[];
@@ -131,6 +135,15 @@ export interface Dip {
   tolerancePct: number;
   breach: boolean;
   locked: boolean;
+  approval: {
+    state: "draft" | "submitted" | "approved";
+    note: string | null;
+    submittedAt: string | null;
+    submittedBy: string | null;
+    approvedAt: string | null;
+    approvedBy: string | null;
+  };
+  transfer: { group: string | null; peerId: string | null; peerDocNo: string | null; imbalanceL: number | null };
   createdAt: string;
   postedAt: string | null;
   voidReason: string | null;
@@ -157,6 +170,7 @@ export interface Dashboard {
 
 export class ApiError extends Error {
   status: number;
+  body: Record<string, unknown> = {};
   constructor(message: string, status: number) {
     super(message);
     this.status = status;
@@ -171,13 +185,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     let message = response.statusText;
+    let detail: Record<string, unknown> = {};
     try {
-      const body = (await response.json()) as { error?: string };
-      if (body.error) message = body.error;
+      detail = (await response.json()) as Record<string, unknown>;
+      if (typeof detail.error === "string") message = detail.error;
     } catch {
       /* non-JSON error body */
     }
-    throw new ApiError(message, response.status);
+    const failure = new ApiError(message, response.status);
+    failure.body = detail;
+    throw failure;
   }
   const type = response.headers.get("content-type") ?? "";
   if (type.includes("application/json")) return (await response.json()) as T;
@@ -247,13 +264,32 @@ export const api = {
       lossPct: number;
       breach: boolean;
       basis: string;
+      approval: { required: boolean; reason: string | null };
     }>("/api/dips/preview", { method: "POST", body: JSON.stringify(body) }),
-  createDip: (body: unknown) => request<{ dip: Dip }>("/api/dips", { method: "POST", body: JSON.stringify(body) }),
+  createDip: (body: unknown) =>
+    request<{ dip: Dip; approval?: { required: boolean; reason: string | null } }>("/api/dips", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   updateDip: (id: string, body: unknown) =>
     request<{ dip: Dip }>(`/api/dips/${id}`, { method: "PUT", body: JSON.stringify(body) }),
-  postDip: (id: string) => request<{ dip: Dip }>(`/api/dips/${id}/post`, { method: "POST" }),
-  voidDip: (id: string, reason: string) =>
-    request<{ ok: true }>(`/api/dips/${id}/void`, { method: "POST", body: JSON.stringify({ reason }) }),
+  postDip: (id: string) =>
+    request<{ dip: Dip; peer: Dip | null; transfer: { imbalanceL: number; variancePct: number; ok: boolean } | null }>(
+      `/api/dips/${id}/post`,
+      { method: "POST" },
+    ),
+  submitDip: (id: string) => request<{ dip: Dip }>(`/api/dips/${id}/submit`, { method: "POST" }),
+  approveDip: (id: string) => request<{ dip: Dip }>(`/api/dips/${id}/approve`, { method: "POST" }),
+  rejectDip: (id: string, reason: string) =>
+    request<{ dip: Dip }>(`/api/dips/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) }),
+  pairDip: (id: string, peerId: string) =>
+    request<{ dip: Dip; peer: Dip }>(`/api/dips/${id}/pair`, { method: "POST", body: JSON.stringify({ peerId }) }),
+  unpairDip: (id: string) => request<{ dip: Dip }>(`/api/dips/${id}/pair`, { method: "DELETE" }),
+  voidDip: (id: string, reason: string, withPeer = false) =>
+    request<{ ok: true; voidedPeer: string | null }>(`/api/dips/${id}/void`, {
+      method: "POST",
+      body: JSON.stringify({ reason, withPeer }),
+    }),
   notifications: () =>
     request<Array<{ id: string; title: string; body: string; severity: string; createdAt: string; ackAt: string | null }>>(
       "/api/notifications",
