@@ -14,6 +14,7 @@ npm run build      # core (tsc) then web (vite)
 npm test           # vitest, core only
 npm run typecheck  # core + web
 npm start          # http://localhost:12000, seeds on first run
+./scripts/serve.sh # build, then serve detached in tmux and wait for a 200
 ```
 
 ## Gotchas
